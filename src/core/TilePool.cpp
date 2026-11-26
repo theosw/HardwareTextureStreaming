@@ -13,8 +13,10 @@ namespace stt
         Reset();
         m_device = device;
         m_context = context;
-        const std::uint32_t clampedChunkMB = std::max<std::uint32_t>(16u, chunkSizeMB);
-        const std::uint32_t clampedBudgetMB = std::max<std::uint32_t>(clampedChunkMB, budgetMB);
+        // D3D11 caps a single tile pool buffer strictly below 4 GiB (4096 MiB = 0x100000000 fails ResizeTilePool).
+        constexpr std::uint32_t kMaxSinglePoolMB = 3840u;
+        const std::uint32_t clampedChunkMB = std::clamp<std::uint32_t>(chunkSizeMB, 16u, 512u);
+        const std::uint32_t clampedBudgetMB = std::clamp<std::uint32_t>(budgetMB, clampedChunkMB, kMaxSinglePoolMB);
         m_chunkTiles = (clampedChunkMB * 1024u) / 64u;
         m_budgetTiles = (clampedBudgetMB * 1024u) / 64u;
     }
@@ -55,6 +57,11 @@ namespace stt
         const std::uint32_t chunksNeeded = (minExtraTiles + m_chunkTiles - 1u) / m_chunkTiles;
         const std::uint32_t newTiles = std::min(m_budgetTiles, m_poolTiles + std::max(1u, chunksNeeded) * m_chunkTiles);
         if (newTiles <= m_poolTiles || !ResizeBuffer(newTiles)) {
+            // If D3D11 refuses to grow the pool further (VRAM limit or driver cap), clamp the
+            // advertised budget to the actual pool size so callers immediately fall back cleanly.
+            if (m_poolTiles > 0) {
+                m_budgetTiles = m_poolTiles;
+            }
             return false;
         }
         InsertAndCoalesce(m_poolTiles, newTiles - m_poolTiles);

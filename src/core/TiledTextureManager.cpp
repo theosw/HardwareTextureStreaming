@@ -151,7 +151,7 @@ namespace stt
         }
 
         m_tilePool.Initialize(m_device2.Get(), m_context2.Get(), budgetMB, m_config.chunkSizeMB);
-        m_cachedPoolBudgetTiles = m_tilePool.GetStats().budgetTiles;
+        m_cachedPoolBudgetTiles.store(m_tilePool.GetStats().budgetTiles, std::memory_order_relaxed);
         m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
         m_reservedInitTiles = 0;
 
@@ -214,7 +214,7 @@ namespace stt
 
             m_tilePool.Reset();
             m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
-            m_cachedPoolBudgetTiles = 0;
+            m_cachedPoolBudgetTiles.store(0, std::memory_order_relaxed);
             m_context2.Reset();
             m_device2.Reset();
         }
@@ -506,7 +506,8 @@ namespace stt
             {
                 std::scoped_lock entriesLk(m_entriesMutex);
                 const std::uint32_t used = m_cachedPoolUsedTiles.load(std::memory_order_relaxed) + m_reservedInitTiles;
-                if (used + neededInitialTiles > m_cachedPoolBudgetTiles) {
+                const std::uint32_t budget = m_cachedPoolBudgetTiles.load(std::memory_order_relaxed);
+                if (used + neededInitialTiles > budget) {
                     tiledTex->Release();
                     m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
                     return false;
@@ -673,6 +674,19 @@ namespace stt
             return false;
         }
 
+        auto rollbackPartialInit = [&]() {
+            for (std::uint32_t m = 0; m < entry.standardMips.size(); ++m) {
+                if (entry.standardMips[m].mapped) {
+                    UnmapStandardMip(entry, m);
+                }
+            }
+            if (entry.packedTailMapped) {
+                m_tilePool.ScheduleFree(std::move(entry.packedTailAllocation), m_frameIndex + kTileReclaimFenceFrames);
+                entry.packedTailAllocation = {};
+                entry.packedTailMapped = false;
+            }
+        };
+
         // 1. Allocate & map packed mip tail.
         if (entry.packedMipDesc.NumTilesForPackedMips > 0 && !entry.packedTailMapped) {
             auto alloc = m_tilePool.Allocate(entry.packedMipDesc.NumTilesForPackedMips);
@@ -700,10 +714,12 @@ namespace stt
                 if (actualTopMip <= entry.alwaysResidentMip) {
                     break;
                 }
+                rollbackPartialInit();
                 return false;
             }
             if (!MapStandardMip(entry, um, *alloc)) {
                 m_tilePool.FreeImmediate(*alloc);
+                rollbackPartialInit();
                 return false;
             }
             actualTopMip = um;
@@ -894,6 +910,7 @@ namespace stt
             }
             const auto stats = m_tilePool.GetStats();
             m_cachedPoolUsedTiles.store(stats.liveTiles + stats.pendingFreeTiles, std::memory_order_relaxed);
+            m_cachedPoolBudgetTiles.store(stats.budgetTiles, std::memory_order_relaxed);
         }
     }
 
@@ -1268,6 +1285,7 @@ namespace stt
 
         const auto poolStats = m_tilePool.GetStats();
         m_cachedPoolUsedTiles.store(poolStats.liveTiles + poolStats.pendingFreeTiles, std::memory_order_relaxed);
+        m_cachedPoolBudgetTiles.store(poolStats.budgetTiles, std::memory_order_relaxed);
     }
 
     void TiledTextureManager::SetStreamingEnabled(bool enabled)

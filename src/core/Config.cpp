@@ -70,7 +70,7 @@ namespace stt
                 ini.GetDoubleValue("General", "StatsIntervalSeconds", cfg.statsIntervalSeconds), 0.0, 3600.0);
 
             cfg.poolBudgetMB = static_cast<std::uint32_t>(std::clamp<long>(
-                ini.GetLongValue("TilePool", "PoolBudgetMB", static_cast<long>(cfg.poolBudgetMB)), 0L, 32768L));
+                ini.GetLongValue("TilePool", "PoolBudgetMB", static_cast<long>(cfg.poolBudgetMB)), 0L, 3840L));
             const auto rawChunk = static_cast<std::uint32_t>(std::clamp<long>(
                 ini.GetLongValue("TilePool", "ChunkSizeMB", static_cast<long>(cfg.chunkSizeMB)), 16L, 512L));
             cfg.chunkSizeMB = std::max<std::uint32_t>(16u, (rawChunk / 16u) * 16u);
@@ -185,7 +185,8 @@ namespace stt
         }
         const double totalMB = static_cast<double>(dedicatedVramBytes) / (1024.0 * 1024.0);
         const auto rawTarget = static_cast<std::uint32_t>(totalMB * 0.35);
-        const auto clamped = std::clamp<std::uint32_t>(rawTarget, 512u, 4096u);
+        // D3D11 single tile pool must stay strictly below 4 GiB (0x100000000 fails ResizeTilePool).
+        const auto clamped = std::clamp<std::uint32_t>(rawTarget, 512u, 3840u);
         return (clamped / 64u) * 64u;
     }
 }

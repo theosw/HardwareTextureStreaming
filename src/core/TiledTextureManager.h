@@ -285,7 +285,7 @@ namespace stt
         mutable std::mutex m_entriesMutex;
         std::uint64_t m_nextEntryId = 1;
         std::uint32_t m_reservedInitTiles = 0;
-        std::uint32_t m_cachedPoolBudgetTiles = 0;
+        std::atomic<std::uint32_t> m_cachedPoolBudgetTiles{ 0 };
         std::atomic<std::uint32_t> m_cachedPoolUsedTiles{ 0 };
         std::unordered_map<std::uint64_t, std::unique_ptr<TiledTextureEntry>> m_entries;
         std::unordered_map<ID3D11Texture2D*, std::uint64_t> m_ptrToId;

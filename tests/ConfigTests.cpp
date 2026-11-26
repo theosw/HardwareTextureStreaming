@@ -73,8 +73,8 @@ TEST_CASE("ComputeAutoPoolBudgetMB scales and clamps sensibly", "[config]")
     REQUIRE(stt::ComputeAutoPoolBudgetMB(0) == 1024);
     // 8 GiB VRAM -> 35% = 2867 MiB -> 64 MiB aligned = 2816 MiB
     REQUIRE(stt::ComputeAutoPoolBudgetMB(8ULL * 1024 * 1024 * 1024) == 2816);
-    // 24 GiB VRAM -> clamped to 4096 MiB
-    REQUIRE(stt::ComputeAutoPoolBudgetMB(24ULL * 1024 * 1024 * 1024) == 4096);
+    // 24 GiB VRAM -> clamped to 3840 MiB (strictly below D3D11's 4 GiB single tile pool limit)
+    REQUIRE(stt::ComputeAutoPoolBudgetMB(24ULL * 1024 * 1024 * 1024) == 3840);
     // 1 GiB VRAM -> clamped to 512 MiB
     REQUIRE(stt::ComputeAutoPoolBudgetMB(1ULL * 1024 * 1024 * 1024) == 512);
 }
