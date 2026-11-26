@@ -29,7 +29,7 @@ namespace stt
         double evictDelaySeconds = 4.0;
         double uploadBudgetMBPerFrame = 8.0;
         double sceneScanBudgetMs = 0.35;
-        std::uint32_t workerThreads = 2;
+        std::uint32_t workerThreads = 1;
         bool verifyDdsBeforeEvict = true;
 
         // [Exclusions]

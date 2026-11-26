@@ -468,3 +468,154 @@ TEST_CASE("TilePool growth keeps existing tile mappings (single D3D11 tile pool)
     REQUIRE(afterUnmap[0] == 0);
     REQUIRE(afterUnmap[2] == 255);
 }
+
+TEST_CASE("Deferred GPU init pre-reserves tile budget and suppresses worker I/O when probe-only or paused", "[d3d11][gpu][safety]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    const D3D_FEATURE_LEVEL requested[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, requested, 2,
+        D3D11_SDK_VERSION, &device, nullptr, &context);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, requested, 2,
+            D3D11_SDK_VERSION, &device, nullptr, &context);
+    }
+    REQUIRE(SUCCEEDED(hr));
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 opts1{};
+    REQUIRE(SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &opts1, sizeof(opts1))));
+    if (opts1.TiledResourcesTier == D3D11_TILED_RESOURCES_NOT_SUPPORTED) {
+        WARN("Skipping GPU tiled test: adapter does not support D3D11.2 Tiled Resources");
+        return;
+    }
+
+    struct CountingReader final : public stt::IDDSFileReader
+    {
+        std::atomic<int> headerCalls{ 0 };
+        std::atomic<int> mipCalls{ 0 };
+
+        std::optional<stt::DDSHeaderInfo> ReadHeader(std::string_view, std::string*) override
+        {
+            headerCalls.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        bool ReadMips(std::string_view, const stt::DDSHeaderInfo&, std::uint32_t, std::uint32_t,
+            std::vector<stt::ReadMipPayload>&, std::string*) override
+        {
+            mipCalls.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    };
+
+    constexpr std::uint32_t kDim = 1024;
+    constexpr std::uint32_t kMips = 11;
+    std::vector<std::vector<std::uint8_t>> mipBuffers(kMips);
+    std::vector<D3D11_SUBRESOURCE_DATA> subresources(kMips);
+    for (std::uint32_t m = 0; m < kMips; ++m) {
+        const auto ml = stt::ComputeMipLayout(DXGI_FORMAT_R8G8B8A8_UNORM, kDim, kDim, m, 0);
+        mipBuffers[m].resize(static_cast<std::size_t>(ml.byteSize));
+        FillSolidRGBA(mipBuffers[m], 255, 0, 0, 255);
+        subresources[m].pSysMem = mipBuffers[m].data();
+        subresources[m].SysMemPitch = ml.rowPitch;
+        subresources[m].SysMemSlicePitch = ml.slicePitch;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = kDim;
+    texDesc.Height = kDim;
+    texDesc.MipLevels = kMips;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    // Part A: CompatibilityProbeOnly + SetDeferAllGpuInits(true) with a 16 MiB (256-tile) budget.
+    // One 1024x1024 RGBA8 full chain uses ~85 tiles -> 3 textures fit (255 tiles), 4th MUST cleanly fall back!
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 16;
+        cfg.chunkSizeMB = 16;
+        cfg.compatibilityProbeOnly = true;
+
+        auto reader = std::make_shared<CountingReader>();
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(true);
+
+        std::vector<ComPtr<ID3D11Texture2D>> created;
+        bool rejectedOverBudget = false;
+
+        // Create textures from a background thread (matching Skyrim's asset loader threads).
+        std::thread loader([&] {
+            for (int i = 0; i < 4; ++i) {
+                ComPtr<ID3D11Texture2D> t;
+                if (manager.TryCreateTiledTexture(&DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &t)) {
+                    created.push_back(std::move(t));
+                } else {
+                    rejectedOverBudget = true;
+                }
+            }
+        });
+        loader.join();
+
+        REQUIRE(created.size() >= 2);
+        REQUIRE(created.size() <= 3);
+        REQUIRE(rejectedOverBudget);
+        REQUIRE(manager.GetTelemetry().pendingInitCount == created.size());
+
+        // Bind a path and tick: probeOnly must NEVER dispatch reader calls.
+        manager.BindTexturePath(created[0].Get(), "textures\\architecture\\post.dds");
+        manager.TickRenderThread(0.016);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        REQUIRE(manager.GetTelemetry().pendingInitCount == 0);
+        REQUIRE(reader->headerCalls.load() == 0);
+        REQUIRE(reader->mipCalls.load() == 0);
+
+        created.clear();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 5; ++i) {
+            manager.TickRenderThread(0.016);
+        }
+        REQUIRE(manager.GetTelemetry().pool.liveTiles == 0);
+        manager.Shutdown();
+    }
+
+    // Part B: SetIoPaused(true) suppresses reader calls until unpaused.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 32;
+        cfg.chunkSizeMB = 16;
+        cfg.compatibilityProbeOnly = false;
+        cfg.workerThreads = 1;
+
+        auto reader = std::make_shared<CountingReader>();
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(true);
+        manager.SetIoPaused(true);
+
+        ComPtr<ID3D11Texture2D> t;
+        REQUIRE(manager.TryCreateTiledTexture(&DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &t));
+        manager.BindTexturePath(t.Get(), "textures\\architecture\\post.dds");
+        manager.TickRenderThread(0.016);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        REQUIRE(reader->headerCalls.load() == 0);
+
+        // Once unpaused (settled gameplay), header verification dispatches.
+        manager.SetIoPaused(false);
+        manager.TickRenderThread(0.016);
+        for (int i = 0; i < 20 && reader->headerCalls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(reader->headerCalls.load() == 1);
+
+        t.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 5; ++i) {
+            manager.TickRenderThread(0.016);
+        }
+        manager.Shutdown();
+    }
+}

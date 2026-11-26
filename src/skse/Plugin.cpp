@@ -4,6 +4,7 @@
 namespace
 {
     stt::Config g_startupConfig{};
+    std::uint32_t g_mainThreadId = 0;
 
     spdlog::level::level_enum ParseLogLevel(std::string_view lvl) noexcept
     {
@@ -56,7 +57,7 @@ namespace
         }
         switch (msg->type) {
         case SKSE::MessagingInterface::kPostLoad:
-            stt::skse::InstallEarlyHooks(g_startupConfig);
+            stt::skse::InstallEarlyHooks(g_startupConfig, g_mainThreadId);
             break;
         case SKSE::MessagingInterface::kDataLoaded:
             stt::skse::EnsureLateAttach();
@@ -90,6 +91,7 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Query(const SKSE::QueryInterface* a
 
 extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 {
+    g_mainThreadId = ::GetCurrentThreadId();
     std::string iniWarning;
     const auto iniPath = GetIniPath();
     g_startupConfig = stt::LoadConfigFromFile(iniPath, &iniWarning);

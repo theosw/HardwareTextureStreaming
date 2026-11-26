@@ -19,6 +19,12 @@ namespace stt::skse
         bool g_deviceAttached = false;
         bool g_rendererBeginHooked = false;
 
+        std::uint32_t g_mainThreadId = 0;
+        std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
+        std::atomic<bool> g_scannerResetRequested{ false };
+        double g_postLoadSettleRemainingSec = 2.0;
+        bool g_wasScanningAllowed = false;
+
         using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
             IDXGIAdapter*,
             D3D_DRIVER_TYPE,
@@ -90,6 +96,11 @@ namespace stt::skse
                 return;
             }
 
+            // Never touch ID3D11DeviceContext directly from CreateTexture2D; drain all GPU tile inits
+            // inside hk_RendererBegin on the single active render thread. Start with background I/O paused
+            // until the game finishes loading into live gameplay.
+            g_manager.SetDeferAllGpuInits(true);
+            g_manager.SetIoPaused(true);
             g_scanner.Configure(g_config);
 
             // Hook ID3D11Device::CreateTexture2D (vtable slot 5).
@@ -161,6 +172,17 @@ namespace stt::skse
             }
         }
 
+        bool IsLoadingOrMenuTransition()
+        {
+            auto* ui = RE::UI::GetSingleton();
+            if (!ui) {
+                return true;
+            }
+            return ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
+        }
+
         void MaybeLogTelemetry(std::chrono::steady_clock::time_point now)
         {
             if (g_config.statsIntervalSeconds <= 0.0) {
@@ -181,13 +203,16 @@ namespace stt::skse
             const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
             const double savedMB = std::max(0.0, fullMB - residentMB);
             logger::info(
-                "[Telemetry] active={} tracked={} (bound={}, verified={}) fading={} inFlight={} | "
+                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, pending={}, skipped={}) fading={} inFlight={} | "
                 "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
                 t.streamingActive,
+                g_manager.IsIoPaused(),
                 t.trackedTextures,
                 t.boundPathTextures,
                 t.verifiedDdsTextures,
+                t.pendingInitCount,
+                t.totalSkipped,
                 t.activeFadingTextures,
                 t.inFlightReads,
                 t.pool.LiveMB(),
@@ -212,15 +237,59 @@ namespace stt::skse
                 return;
             }
 
+            const std::uint32_t tid = ::GetCurrentThreadId();
+            const std::uint32_t prevTid = g_lastRenderThreadId.exchange(tid, std::memory_order_relaxed);
+            if (prevTid != 0 && prevTid != tid) {
+                logger::info("[D3D11Hooks] Render thread switched: {} -> {}", prevTid, tid);
+            }
+
             const auto now = std::chrono::steady_clock::now();
             double dtSec = 1.0 / 60.0;
             if (g_lastFrameTime.time_since_epoch().count() != 0) {
-                dtSec = std::chrono::duration<double>(now - g_lastFrameTime).count();
+                dtSec = std::clamp(std::chrono::duration<double>(now - g_lastFrameTime).count(), 0.0, 0.25);
             }
             g_lastFrameTime = now;
 
-            PollDebugHotkeys();
-            g_scanner.Step(g_manager);
+            const bool onMainThread = (g_mainThreadId != 0 && tid == g_mainThreadId);
+
+            // SceneScanner and BSResource workers ONLY run on Skyrim's Main Thread after loading/menu
+            // transitions have settled, and never in CompatibilityProbeOnly mode.
+            if (!onMainThread) {
+                g_manager.SetIoPaused(true);
+                g_postLoadSettleRemainingSec = 2.0;
+                g_scannerResetRequested.store(true, std::memory_order_release);
+                g_wasScanningAllowed = false;
+            } else {
+                if (g_scannerResetRequested.exchange(false, std::memory_order_acq_rel)) {
+                    g_scanner.Reset();
+                }
+
+                const bool inTransition = IsLoadingOrMenuTransition();
+                if (g_config.compatibilityProbeOnly || inTransition) {
+                    g_manager.SetIoPaused(true);
+                    if (inTransition) {
+                        g_postLoadSettleRemainingSec = 2.0;
+                        if (g_wasScanningAllowed) {
+                            g_scanner.Reset();
+                            g_wasScanningAllowed = false;
+                        }
+                    }
+                } else {
+                    if (g_postLoadSettleRemainingSec > 0.0) {
+                        g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
+                        g_manager.SetIoPaused(true);
+                    } else {
+                        if (!g_wasScanningAllowed) {
+                            logger::info("[D3D11Hooks] Gameplay settled on main thread {}; enabling scene scanner and async I/O", tid);
+                            g_wasScanningAllowed = true;
+                        }
+                        g_manager.SetIoPaused(false);
+                        PollDebugHotkeys();
+                        g_scanner.Step(g_manager);
+                    }
+                }
+            }
+
             g_manager.TickRenderThread(dtSec);
             MaybeLogTelemetry(now);
         }
@@ -249,9 +318,10 @@ namespace stt::skse
         }
     }
 
-    void InstallEarlyHooks(const Config& config)
+    void InstallEarlyHooks(const Config& config, std::uint32_t mainThreadId)
     {
         g_config = config;
+        g_mainThreadId = mainThreadId;
         if (!g_config.enabled) {
             logger::info("[D3D11Hooks] Disabled via INI");
             return;
@@ -307,6 +377,7 @@ namespace stt::skse
 
     void OnGameStateReset()
     {
-        g_scanner.Reset();
+        g_manager.SetIoPaused(true);
+        g_scannerResetRequested.store(true, std::memory_order_release);
     }
 }

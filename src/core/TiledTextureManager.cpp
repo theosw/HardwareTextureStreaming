@@ -151,9 +151,14 @@ namespace stt
         }
 
         m_tilePool.Initialize(m_device2.Get(), m_context2.Get(), budgetMB, m_config.chunkSizeMB);
+        m_cachedPoolBudgetTiles = m_tilePool.GetStats().budgetTiles;
+        m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
+        m_reservedInitTiles = 0;
 
-        // Start background DDS reader worker pool.
-        const std::uint32_t numWorkers = std::clamp<std::uint32_t>(m_config.workerThreads, 1u, 8u);
+        // Start background DDS reader worker pool (disabled in CompatibilityProbeOnly mode).
+        const std::uint32_t numWorkers = m_config.compatibilityProbeOnly
+            ? 0u
+            : std::clamp<std::uint32_t>(m_config.workerThreads, 1u, 8u);
         m_workers.reserve(numWorkers);
         for (std::uint32_t i = 0; i < numWorkers; ++i) {
             m_workers.emplace_back([this] { WorkerLoop(); });
@@ -187,26 +192,32 @@ namespace stt
         }
 
         {
-            std::scoped_lock lk(m_entriesMutex);
-            m_entries.clear();
-            m_ptrToId.clear();
-        }
-        {
-            std::scoped_lock lk(m_pendingInitMutex);
-            m_pendingInits.clear();
-        }
-        {
-            std::scoped_lock lk(m_workerMutex);
-            m_readQueue.clear();
-        }
-        {
-            std::scoped_lock lk(m_completedMutex);
-            m_completedReads.clear();
-        }
+            std::scoped_lock gpuLk(m_gpuMutex);
+            {
+                std::scoped_lock lk(m_entriesMutex);
+                m_entries.clear();
+                m_ptrToId.clear();
+                m_reservedInitTiles = 0;
+            }
+            {
+                std::scoped_lock lk(m_pendingInitMutex);
+                m_pendingInits.clear();
+            }
+            {
+                std::scoped_lock lk(m_workerMutex);
+                m_readQueue.clear();
+            }
+            {
+                std::scoped_lock lk(m_completedMutex);
+                m_completedReads.clear();
+            }
 
-        m_tilePool.Reset();
-        m_context2.Reset();
-        m_device2.Reset();
+            m_tilePool.Reset();
+            m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
+            m_cachedPoolBudgetTiles = 0;
+            m_context2.Reset();
+            m_device2.Reset();
+        }
         m_reader.reset();
         m_supported = false;
     }
@@ -403,9 +414,19 @@ namespace stt
         entry->targetMip = initialTopMip;
         entry->currentMinLod = static_cast<float>(initialTopMip);
 
+        // Pre-compute initial tile requirement and reserve budget BEFORE exposing tiledTex to the caller.
+        // If the pool would exceed its budget (e.g. in probeOnly mode on a huge modlist), fall back cleanly
+        // to Skyrim's normal CreateTexture2D instead of ever leaving an unmapped/black tiled texture.
+        std::uint32_t neededInitialTiles = packedDesc.NumTilesForPackedMips;
+        for (UINT m = initialTopMip; m < packedDesc.NumStandardMips; ++m) {
+            neededInitialTiles +=
+                tilings[m].WidthInTiles * tilings[m].HeightInTiles * std::max<UINT>(1u, tilings[m].DepthInTiles);
+        }
+
         // Copy only the mips we intend to upload initially (packed tail + [initialTopMip .. mipLevels-1]).
         PendingInit initPacket{};
         initPacket.initialTopMip = initialTopMip;
+        initPacket.reservedTiles = neededInitialTiles;
         initPacket.mips.reserve(tiledDesc.MipLevels - initialTopMip);
         for (UINT m = initialTopMip; m < tiledDesc.MipLevels; ++m) {
             const auto ml = ComputeMipLayout(tiledDesc.Format, tiledDesc.Width, tiledDesc.Height, m, 0);
@@ -441,36 +462,61 @@ namespace stt
             initPacket.mips.push_back(std::move(upload));
         }
 
-        std::uint64_t entryId = 0;
-        TiledTextureEntry* rawEntry = nullptr;
-        {
-            std::scoped_lock lk(m_entriesMutex);
-            entryId = m_nextEntryId++;
-            entry->id = entryId;
-            rawEntry = entry.get();
-            m_ptrToId[tiledTex] = entryId;
-            m_entries.emplace(entryId, std::move(entry));
-        }
-        initPacket.entryId = entryId;
-        AttachDestroySentinel(tiledTex, entryId);
+        const bool syncInit =
+            !m_deferAllGpuInits.load(std::memory_order_acquire) &&
+            (::GetCurrentThreadId() == m_renderThreadId.load(std::memory_order_relaxed));
 
-        // If we are on the render thread right now, map & upload immediately so the texture is ready on the spot.
-        // If we are on a background loader thread, queue for the next TickRenderThread (zero context race, zero deadlock).
-        if (::GetCurrentThreadId() == m_renderThreadId.load(std::memory_order_relaxed)) {
-            if (!InitializeEntryOnGpu(*rawEntry, initPacket)) {
-                // Tile pool completely exhausted even after evictions: clean up and fall back to standard texture.
-                {
-                    std::scoped_lock lk(m_entriesMutex);
-                    m_ptrToId.erase(tiledTex);
-                    m_entries.erase(entryId);
-                }
+        std::uint64_t entryId = 0;
+        if (syncInit) {
+            std::scoped_lock gpuLk(m_gpuMutex);
+            std::scoped_lock entriesLk(m_entriesMutex);
+            const auto poolStats = m_tilePool.GetStats();
+            const std::uint32_t used = poolStats.liveTiles + poolStats.pendingFreeTiles + m_reservedInitTiles;
+            if (neededInitialTiles > poolStats.budgetTiles ||
+                (m_config.compatibilityProbeOnly && used + neededInitialTiles > poolStats.budgetTiles)) {
                 tiledTex->Release();
                 m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
+            entryId = m_nextEntryId++;
+            entry->id = entryId;
+            TiledTextureEntry* rawEntry = entry.get();
+            m_ptrToId[tiledTex] = entryId;
+            m_entries.emplace(entryId, std::move(entry));
+            initPacket.entryId = entryId;
+
+            if (!InitializeEntryOnGpu(*rawEntry, initPacket)) {
+                m_ptrToId.erase(tiledTex);
+                m_entries.erase(entryId);
+                tiledTex->Release();
+                m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            const auto afterStats = m_tilePool.GetStats();
+            m_cachedPoolUsedTiles.store(afterStats.liveTiles + afterStats.pendingFreeTiles, std::memory_order_relaxed);
+            AttachDestroySentinel(tiledTex, entryId);
         } else {
-            std::scoped_lock lk(m_pendingInitMutex);
-            m_pendingInits.push_back(std::move(initPacket));
+            {
+                std::scoped_lock entriesLk(m_entriesMutex);
+                const std::uint32_t used = m_cachedPoolUsedTiles.load(std::memory_order_relaxed) + m_reservedInitTiles;
+                if (used + neededInitialTiles > m_cachedPoolBudgetTiles) {
+                    tiledTex->Release();
+                    m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                entryId = m_nextEntryId++;
+                entry->id = entryId;
+                entry->reservedTiles = neededInitialTiles;
+                m_reservedInitTiles += neededInitialTiles;
+                m_ptrToId[tiledTex] = entryId;
+                m_entries.emplace(entryId, std::move(entry));
+            }
+            initPacket.entryId = entryId;
+            AttachDestroySentinel(tiledTex, entryId);
+            {
+                std::scoped_lock pendingLk(m_pendingInitMutex);
+                m_pendingInits.push_back(std::move(initPacket));
+            }
         }
 
         *ppTexture2D = tiledTex;
@@ -792,6 +838,12 @@ namespace stt
             e.destroyed.store(true, std::memory_order_release);
             m_ptrToId.erase(e.texture);
 
+            // Release any pre-reserved init tiles if texture was destroyed before GPU init.
+            if (e.reservedTiles > 0) {
+                m_reservedInitTiles = (m_reservedInitTiles >= e.reservedTiles) ? (m_reservedInitTiles - e.reservedTiles) : 0;
+                e.reservedTiles = 0;
+            }
+
             // Reclaim all tiles behind the GPU frame fence (do NOT touch dead ID3D11Texture2D).
             if (e.packedTailMapped) {
                 m_tilePool.ScheduleFree(std::move(e.packedTailAllocation), m_frameIndex + kTileReclaimFenceFrames);
@@ -824,7 +876,17 @@ namespace stt
             if (it == m_entries.end()) {
                 continue;
             }
-            InitializeEntryOnGpu(*it->second, init);
+            auto& entry = *it->second;
+            if (entry.reservedTiles > 0) {
+                m_reservedInitTiles = (m_reservedInitTiles >= entry.reservedTiles) ? (m_reservedInitTiles - entry.reservedTiles) : 0;
+                entry.reservedTiles = 0;
+            }
+            if (!InitializeEntryOnGpu(entry, init)) {
+                spdlog::warn("[TiledTextures] Deferred GPU init failed for entry {} ({}x{}); tile pool full",
+                    entry.id, entry.width, entry.height);
+            }
+            const auto stats = m_tilePool.GetStats();
+            m_cachedPoolUsedTiles.store(stats.liveTiles + stats.pendingFreeTiles, std::memory_order_relaxed);
         }
     }
 
@@ -1060,7 +1122,7 @@ namespace stt
 
     void TiledTextureManager::DispatchReadRequests()
     {
-        if (!m_reader) {
+        if (!m_reader || m_config.compatibilityProbeOnly || m_ioPaused.load(std::memory_order_acquire)) {
             return;
         }
 
@@ -1183,6 +1245,7 @@ namespace stt
         if (!m_supported) {
             return;
         }
+        std::scoped_lock gpuLk(m_gpuMutex);
         m_renderThreadId.store(::GetCurrentThreadId(), std::memory_order_relaxed);
         const double clampedDt = std::clamp(deltaSeconds, 0.0, 0.25);
         ++m_frameIndex;
@@ -1195,6 +1258,9 @@ namespace stt
         AdvanceMinLodFades(clampedDt);
         EvaluateEvictions();
         DispatchReadRequests();
+
+        const auto poolStats = m_tilePool.GetStats();
+        m_cachedPoolUsedTiles.store(poolStats.liveTiles + poolStats.pendingFreeTiles, std::memory_order_relaxed);
     }
 
     void TiledTextureManager::SetStreamingEnabled(bool enabled)
@@ -1220,6 +1286,7 @@ namespace stt
         if (!m_supported) {
             return;
         }
+        std::scoped_lock gpuLk(m_gpuMutex);
         std::scoped_lock lk(m_entriesMutex);
         for (auto& [id, ptr] : m_entries) {
             auto& e = *ptr;
@@ -1257,6 +1324,7 @@ namespace stt
     StreamerTelemetry TiledTextureManager::GetTelemetry() const
     {
         StreamerTelemetry t{};
+        std::scoped_lock gpuLk(m_gpuMutex);
         t.tiledResourcesSupported = m_supported;
         t.tiledTier = m_tiledTier;
         t.streamingActive = m_streamingEnabled.load(std::memory_order_relaxed);

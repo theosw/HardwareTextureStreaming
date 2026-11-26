@@ -111,10 +111,19 @@ namespace stt
         // - queues highest-priority async DDS promotion reads
         void TickRenderThread(double deltaSeconds);
 
-        // A/B debug toggles.
+        // A/B debug toggles and runtime gating.
         void SetStreamingEnabled(bool enabled);
         [[nodiscard]] bool IsStreamingEnabled() const noexcept;
         void TriggerFadeTestSweep();
+
+        // When true, TryCreateTiledTexture never touches ID3D11DeviceContext directly;
+        // all GPU tile mapping and initial uploads happen exclusively inside TickRenderThread.
+        // Enable in Skyrim so CreateTexture2D on any thread can never race with rendering.
+        void SetDeferAllGpuInits(bool defer) noexcept { m_deferAllGpuInits.store(defer, std::memory_order_release); }
+
+        // Pauses dispatching new background DDS reads (e.g. during Skyrim loading screens).
+        void SetIoPaused(bool paused) noexcept { m_ioPaused.store(paused, std::memory_order_release); }
+        [[nodiscard]] bool IsIoPaused() const noexcept { return m_ioPaused.load(std::memory_order_relaxed); }
 
         [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
         [[nodiscard]] StreamerTelemetry GetTelemetry() const;
@@ -151,6 +160,7 @@ namespace stt
         {
             std::uint64_t entryId = 0;
             std::uint32_t initialTopMip = 0;
+            std::uint32_t reservedTiles = 0;
             std::vector<InitialMipUpload> mips;
         };
 
@@ -202,6 +212,7 @@ namespace stt
             std::uint32_t mappedTopMip = 0;      // Finest mip currently mapped & populated
             std::uint32_t targetMip = 0;         // Desired finest mip
             float currentMinLod = 0.0f;          // Current float MinLOD sent to D3D11
+            std::uint32_t reservedTiles = 0;     // Tiles pre-reserved while waiting in pendingInitQueue
             bool initializedOnGpu = false;
 
             std::string ddsPath;
@@ -257,13 +268,20 @@ namespace stt
         bool m_supported = false;
         D3D11_TILED_RESOURCES_TIER m_tiledTier = D3D11_TILED_RESOURCES_NOT_SUPPORTED;
         std::atomic<bool> m_streamingEnabled{ true };
+        std::atomic<bool> m_deferAllGpuInits{ false };
+        std::atomic<bool> m_ioPaused{ false };
         std::atomic<std::uint32_t> m_renderThreadId{ 0 };
         std::atomic<bool> m_shutdown{ false };
 
         std::shared_ptr<LifetimeHub> m_lifetimeHub;
 
+        // Lock hierarchy (strict): m_gpuMutex -> m_entriesMutex -> leaf queue mutexes.
+        mutable std::mutex m_gpuMutex;
         mutable std::mutex m_entriesMutex;
         std::uint64_t m_nextEntryId = 1;
+        std::uint32_t m_reservedInitTiles = 0;
+        std::uint32_t m_cachedPoolBudgetTiles = 0;
+        std::atomic<std::uint32_t> m_cachedPoolUsedTiles{ 0 };
         std::unordered_map<std::uint64_t, std::unique_ptr<TiledTextureEntry>> m_entries;
         std::unordered_map<ID3D11Texture2D*, std::uint64_t> m_ptrToId;
 
