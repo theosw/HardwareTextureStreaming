@@ -18,6 +18,14 @@ namespace stt::skse
         std::mutex g_attachMutex;
         bool g_deviceAttached = false;
         bool g_rendererBeginHooked = false;
+        bool g_rendererEndHooked = false;
+
+        // Serializes background CreateTexture2D(MISC_TILED) against the active D3D11 frame window
+        // (Renderer::Begin .. Renderer::End, including ENB/TRP Present) to avoid a cross-thread
+        // deadlock inside NVIDIA's nvwgf2umx D3D11 driver.
+        std::recursive_timed_mutex g_renderFrameMutex;
+        thread_local bool t_holdsRenderFrameLock = false;
+        std::atomic<std::uint64_t> g_createFrameLockTimeouts{ 0 };
 
         std::uint32_t g_mainThreadId = 0;
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
@@ -43,7 +51,9 @@ namespace stt::skse
         CreateTexture2DFn g_origCreateTexture2D = nullptr;
 
         using RendererBeginFn = void (*)(RE::BSGraphics::Renderer*, std::uint32_t);
+        using RendererEndFn = void (*)(RE::BSGraphics::Renderer*);
         RendererBeginFn g_origRendererBegin = nullptr;
+        RendererEndFn g_origRendererEnd = nullptr;
 
         std::chrono::steady_clock::time_point g_lastFrameTime{};
         std::chrono::steady_clock::time_point g_lastStatsLogTime{};
@@ -75,9 +85,17 @@ namespace stt::skse
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D)
         {
-            if (g_manager.IsSupported() &&
-                g_manager.TryCreateTiledTexture(g_origCreateTexture2D, device, desc, initialData, ppTexture2D)) {
-                return S_OK;
+            if (g_manager.IsSupported() && g_manager.IsCandidateForTiled(desc, initialData)) {
+                // Keep CreateTexture2D(MISC_TILED) outside the active Renderer::Begin..End window
+                // (including ENB/TRP Present). Bounded wait guarantees zero deadlocks.
+                std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
+                if (frameLock.try_lock_for(std::chrono::milliseconds(25))) {
+                    if (g_manager.TryCreateTiledTexture(g_origCreateTexture2D, device, desc, initialData, ppTexture2D)) {
+                        return S_OK;
+                    }
+                } else {
+                    g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             return g_origCreateTexture2D(device, desc, initialData, ppTexture2D);
         }
@@ -203,7 +221,7 @@ namespace stt::skse
             const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
             const double savedMB = std::max(0.0, fullMB - residentMB);
             logger::info(
-                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, pending={}, skipped={}) fading={} inFlight={} | "
+                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
                 "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
                 t.streamingActive,
@@ -213,6 +231,7 @@ namespace stt::skse
                 t.verifiedDdsTextures,
                 t.pendingInitCount,
                 t.totalSkipped,
+                g_createFrameLockTimeouts.load(std::memory_order_relaxed),
                 t.activeFadingTextures,
                 t.inFlightReads,
                 t.pool.LiveMB(),
@@ -231,6 +250,11 @@ namespace stt::skse
 
         void hk_RendererBegin(RE::BSGraphics::Renderer* renderer, std::uint32_t windowID)
         {
+            if (g_rendererEndHooked && !t_holdsRenderFrameLock) {
+                g_renderFrameMutex.lock();
+                t_holdsRenderFrameLock = true;
+            }
+
             g_origRendererBegin(renderer, windowID);
 
             if (!g_manager.IsSupported()) {
@@ -294,27 +318,55 @@ namespace stt::skse
             MaybeLogTelemetry(now);
         }
 
-        void InstallRendererBeginHook()
+        void hk_RendererEnd(RE::BSGraphics::Renderer* renderer)
         {
-            if (g_rendererBeginHooked) {
-                return;
+            g_origRendererEnd(renderer);
+
+            if (t_holdsRenderFrameLock) {
+                t_holdsRenderFrameLock = false;
+                g_renderFrameMutex.unlock();
             }
-            const REL::RelocationID beginId{ 75460, 77245 };
-            const auto targetAddr = beginId.address();
-            if (!targetAddr) {
-                logger::error("[D3D11Hooks] Could not resolve BSGraphics::Renderer::Begin");
-                return;
+        }
+
+        void InstallRendererFrameHooks()
+        {
+            if (!g_rendererBeginHooked) {
+                const REL::RelocationID beginId{ 75460, 77245 };
+                const auto targetAddr = beginId.address();
+                if (!targetAddr) {
+                    logger::error("[D3D11Hooks] Could not resolve BSGraphics::Renderer::Begin");
+                } else {
+                    const auto trampoline = Detours::X64::DetourFunction(
+                        targetAddr,
+                        reinterpret_cast<std::uintptr_t>(&hk_RendererBegin));
+                    if (!trampoline) {
+                        logger::error("[D3D11Hooks] Failed to detour BSGraphics::Renderer::Begin");
+                    } else {
+                        g_origRendererBegin = reinterpret_cast<RendererBeginFn>(trampoline);
+                        g_rendererBeginHooked = true;
+                        logger::info("[D3D11Hooks] Hooked BSGraphics::Renderer::Begin (swapchain-free per-frame tick)");
+                    }
+                }
             }
-            const auto trampoline = Detours::X64::DetourFunction(
-                targetAddr,
-                reinterpret_cast<std::uintptr_t>(&hk_RendererBegin));
-            if (!trampoline) {
-                logger::error("[D3D11Hooks] Failed to detour BSGraphics::Renderer::Begin");
-                return;
+
+            if (!g_rendererEndHooked) {
+                const REL::RelocationID endId{ 75461, 77246 };
+                const auto targetAddr = endId.address();
+                if (!targetAddr) {
+                    logger::error("[D3D11Hooks] Could not resolve BSGraphics::Renderer::End");
+                } else {
+                    const auto trampoline = Detours::X64::DetourFunction(
+                        targetAddr,
+                        reinterpret_cast<std::uintptr_t>(&hk_RendererEnd));
+                    if (!trampoline) {
+                        logger::error("[D3D11Hooks] Failed to detour BSGraphics::Renderer::End");
+                    } else {
+                        g_origRendererEnd = reinterpret_cast<RendererEndFn>(trampoline);
+                        g_rendererEndHooked = true;
+                        logger::info("[D3D11Hooks] Hooked BSGraphics::Renderer::End (frame-window serialization active)");
+                    }
+                }
             }
-            g_origRendererBegin = reinterpret_cast<RendererBeginFn>(trampoline);
-            g_rendererBeginHooked = true;
-            logger::info("[D3D11Hooks] Hooked BSGraphics::Renderer::Begin (swapchain-free per-frame tick)");
         }
     }
 
@@ -354,7 +406,7 @@ namespace stt::skse
             }
         }
 
-        InstallRendererBeginHook();
+        InstallRendererFrameHooks();
     }
 
     void EnsureLateAttach()
@@ -372,7 +424,7 @@ namespace stt::skse
                 }
             }
         }
-        InstallRendererBeginHook();
+        InstallRendererFrameHooks();
     }
 
     void OnGameStateReset()

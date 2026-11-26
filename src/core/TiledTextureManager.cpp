@@ -222,6 +222,13 @@ namespace stt
         m_supported = false;
     }
 
+    bool TiledTextureManager::IsCandidateForTiled(
+        const D3D11_TEXTURE2D_DESC* desc,
+        const D3D11_SUBRESOURCE_DATA* initialData) const noexcept
+    {
+        return desc && initialData && IsCandidateDesc(*desc);
+    }
+
     bool TiledTextureManager::IsCandidateDesc(const D3D11_TEXTURE2D_DESC& desc) const noexcept
     {
         if (!m_supported || !m_config.enabled) {
@@ -559,7 +566,7 @@ namespace stt
                 &rangeFlag,
                 &poolStart,
                 &rangeCount,
-                0);
+                D3D11_TILE_MAPPING_NO_OVERWRITE);
             mappedOffset += span.tileCount;
         }
         entry.packedTailAllocation = std::move(allocation);
@@ -608,7 +615,7 @@ namespace stt
                 &rangeFlag,
                 &poolStart,
                 &rangeCount,
-                0);
+                D3D11_TILE_MAPPING_NO_OVERWRITE);
             tileOffset += span.tileCount;
         }
 

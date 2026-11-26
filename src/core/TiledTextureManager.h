@@ -77,6 +77,11 @@ namespace stt
 
         void Shutdown();
 
+        // Fast lock-free pre-check matching TryCreateTiledTexture's eligibility filter.
+        [[nodiscard]] bool IsCandidateForTiled(
+            const D3D11_TEXTURE2D_DESC* desc,
+            const D3D11_SUBRESOURCE_DATA* initialData) const noexcept;
+
         // Intercepts CreateTexture2D. Returns true if the texture was created as a tiled resource
         // (and *ppTexture2D was populated); returns false if caller should invoke original CreateTexture2D.
         bool TryCreateTiledTexture(
