@@ -520,6 +520,7 @@ namespace stt
                 m_entries.emplace(entryId, std::move(entry));
             }
             initPacket.entryId = entryId;
+            initPacket.textureRef = tiledTex; // Keep alive until DrainPendingInits finishes GPU upload
             AttachDestroySentinel(tiledTex, entryId);
             {
                 std::scoped_lock pendingLk(m_pendingInitMutex);
@@ -1046,6 +1047,9 @@ namespace stt
 
     bool TiledTextureManager::EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip)
     {
+        if (!m_allowExistingTextureOps.load(std::memory_order_acquire)) {
+            return false;
+        }
         newTopMip = std::min(newTopMip, entry.alwaysResidentMip);
         if (newTopMip <= entry.mappedTopMip) {
             return false;
@@ -1075,6 +1079,9 @@ namespace stt
 
     bool TiledTextureManager::EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId)
     {
+        if (!m_allowExistingTextureOps.load(std::memory_order_acquire)) {
+            return false;
+        }
         struct Candidate
         {
             TiledTextureEntry* entry = nullptr;
@@ -1278,10 +1285,15 @@ namespace stt
         ProcessDestroyedEntries();
         m_tilePool.Reclaim(m_frameIndex);
         DrainPendingInits();
-        ApplyCompletedReads();
-        AdvanceMinLodFades(clampedDt);
-        EvaluateEvictions();
-        DispatchReadRequests();
+
+        // Only touch existing raw ID3D11Texture2D pointers (SetResourceMinLOD, UpdateTileMappings,
+        // UpdateSubresource) when no other thread is concurrently unloading cells and releasing textures.
+        if (m_allowExistingTextureOps.load(std::memory_order_acquire)) {
+            ApplyCompletedReads();
+            AdvanceMinLodFades(clampedDt);
+            EvaluateEvictions();
+            DispatchReadRequests();
+        }
 
         const auto poolStats = m_tilePool.GetStats();
         m_cachedPoolUsedTiles.store(poolStats.liveTiles + poolStats.pendingFreeTiles, std::memory_order_relaxed);
@@ -1308,7 +1320,7 @@ namespace stt
 
     void TiledTextureManager::TriggerFadeTestSweep()
     {
-        if (!m_supported) {
+        if (!m_supported || !m_allowExistingTextureOps.load(std::memory_order_acquire)) {
             return;
         }
         std::scoped_lock gpuLk(m_gpuMutex);

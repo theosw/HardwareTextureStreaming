@@ -130,6 +130,18 @@ namespace stt
         void SetIoPaused(bool paused) noexcept { m_ioPaused.store(paused, std::memory_order_release); }
         [[nodiscard]] bool IsIoPaused() const noexcept { return m_ioPaused.load(std::memory_order_relaxed); }
 
+        // Gates operations on already-live textures (ApplyCompletedReads, AdvanceMinLodFades,
+        // EvaluateEvictions, DispatchReadRequests). Must be false whenever another thread may be
+        // unloading cells and releasing ID3D11Texture2D objects (e.g. Skyrim's loading screen thread).
+        void SetAllowExistingTextureOps(bool allow) noexcept
+        {
+            m_allowExistingTextureOps.store(allow, std::memory_order_release);
+        }
+        [[nodiscard]] bool AllowExistingTextureOps() const noexcept
+        {
+            return m_allowExistingTextureOps.load(std::memory_order_relaxed);
+        }
+
         [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
         [[nodiscard]] StreamerTelemetry GetTelemetry() const;
         [[nodiscard]] std::optional<float> GetTextureCurrentMinLod(ID3D11Texture2D* texture) const;
@@ -164,6 +176,7 @@ namespace stt
         struct PendingInit
         {
             std::uint64_t entryId = 0;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> textureRef; // Strong ref keeps texture alive until GPU init finishes
             std::uint32_t initialTopMip = 0;
             std::uint32_t reservedTiles = 0;
             std::vector<InitialMipUpload> mips;
@@ -275,6 +288,7 @@ namespace stt
         std::atomic<bool> m_streamingEnabled{ true };
         std::atomic<bool> m_deferAllGpuInits{ false };
         std::atomic<bool> m_ioPaused{ false };
+        std::atomic<bool> m_allowExistingTextureOps{ true };
         std::atomic<std::uint32_t> m_renderThreadId{ 0 };
         std::atomic<bool> m_shutdown{ false };
 

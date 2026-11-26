@@ -115,10 +115,11 @@ namespace stt::skse
             }
 
             // Never touch ID3D11DeviceContext directly from CreateTexture2D; drain all GPU tile inits
-            // inside hk_RendererBegin on the single active render thread. Start with background I/O paused
-            // until the game finishes loading into live gameplay.
+            // inside hk_RendererBegin on the single active render thread. Start with background I/O and
+            // existing-texture streaming ops paused until the game settles into live gameplay.
             g_manager.SetDeferAllGpuInits(true);
             g_manager.SetIoPaused(true);
+            g_manager.SetAllowExistingTextureOps(false);
             g_scanner.Configure(g_config);
 
             // Hook ID3D11Device::CreateTexture2D (vtable slot 5).
@@ -276,9 +277,11 @@ namespace stt::skse
 
             const bool onMainThread = (g_mainThreadId != 0 && tid == g_mainThreadId);
 
-            // SceneScanner and BSResource workers ONLY run on Skyrim's Main Thread after loading/menu
-            // transitions have settled, and never in CompatibilityProbeOnly mode.
+            // SceneScanner, BSResource workers, and existing-texture streaming ops (SetResourceMinLOD,
+            // evictions, promotions) ONLY run on Skyrim's Main Thread after loading/menu transitions have
+            // settled—never on the loading screen thread while Main Thread is unloading cells.
             if (!onMainThread) {
+                g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
                 g_postLoadSettleRemainingSec = 2.0;
                 g_scannerResetRequested.store(true, std::memory_order_release);
@@ -290,6 +293,7 @@ namespace stt::skse
 
                 const bool inTransition = IsLoadingOrMenuTransition();
                 if (g_config.compatibilityProbeOnly || inTransition) {
+                    g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
                     if (inTransition) {
                         g_postLoadSettleRemainingSec = 2.0;
@@ -301,12 +305,14 @@ namespace stt::skse
                 } else {
                     if (g_postLoadSettleRemainingSec > 0.0) {
                         g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
+                        g_manager.SetAllowExistingTextureOps(false);
                         g_manager.SetIoPaused(true);
                     } else {
                         if (!g_wasScanningAllowed) {
                             logger::info("[D3D11Hooks] Gameplay settled on main thread {}; enabling scene scanner and async I/O", tid);
                             g_wasScanningAllowed = true;
                         }
+                        g_manager.SetAllowExistingTextureOps(true);
                         g_manager.SetIoPaused(false);
                         PollDebugHotkeys();
                         g_scanner.Step(g_manager);
@@ -429,6 +435,7 @@ namespace stt::skse
 
     void OnGameStateReset()
     {
+        g_manager.SetAllowExistingTextureOps(false);
         g_manager.SetIoPaused(true);
         g_scannerResetRequested.store(true, std::memory_order_release);
     }

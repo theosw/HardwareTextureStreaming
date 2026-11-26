@@ -618,4 +618,41 @@ TEST_CASE("Deferred GPU init pre-reserves tile budget and suppresses worker I/O 
         }
         manager.Shutdown();
     }
+
+    // Part C: Texture released BEFORE deferred DrainPendingInits runs must stay safely alive via
+    // PendingInit::textureRef during GPU init and then cleanly reclaim all tiles without crashing;
+    // and SetAllowExistingTextureOps(false) pauses existing-texture ops during loading transitions.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 32;
+        cfg.chunkSizeMB = 16;
+        cfg.compatibilityProbeOnly = false;
+        cfg.workerThreads = 1;
+
+        auto reader = std::make_shared<CountingReader>();
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(true);
+        manager.SetAllowExistingTextureOps(false);
+
+        {
+            ComPtr<ID3D11Texture2D> ephemeral;
+            REQUIRE(manager.TryCreateTiledTexture(&DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &ephemeral));
+            // Drop caller's reference BEFORE TickRenderThread runs DrainPendingInits!
+        }
+
+        // First tick drains PendingInit safely (strong textureRef held) and then releases it.
+        manager.TickRenderThread(0.016);
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.016);
+        }
+        const auto s = manager.GetTelemetry();
+        REQUIRE(s.trackedTextures == 0);
+        REQUIRE(s.pool.liveTiles == 0);
+        REQUIRE(s.pool.pendingFreeTiles == 0);
+        REQUIRE(reader->headerCalls.load() == 0);
+        manager.Shutdown();
+    }
 }
