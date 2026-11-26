@@ -1,0 +1,55 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "SkyrimTiledTextures (SE 1.5.97 + AE 1.6.x via TRP_DEPENDENCY_ROOT)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/out/build/default",
+      "cacheVariables": {
+        "ENABLE_SKYRIM_AE": "ON",
+        "ENABLE_SKYRIM_SE": "ON",
+        "ENABLE_SKYRIM_VR": "OFF",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",
+        "VCPKG_INSTALLED_DIR": "$env{TRP_DEPENDENCY_ROOT}/vcpkg_installed",
+        "VCPKG_MANIFEST_INSTALL": "OFF",
+        "STT_COMMONLIBSSE_NG_DIR": "$env{TRP_DEPENDENCY_ROOT}/CommonLibSSE-NG",
+        "STT_DETOURS_DIR": "$env{TRP_DEPENDENCY_ROOT}/detours",
+        "STT_BUILD_TESTS": "ON",
+        "STT_BUILD_PLUGIN": "ON",
+        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /MP2"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "default",
+      "configuration": "Release"
+    },
+    {
+      "name": "tests-release",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": [
+        "SkyrimTiledTexturesTests"
+      ]
+    },
+    {
+      "name": "plugin-release",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": [
+        "SkyrimTiledTextures"
+      ]
+    }
+  ]
+}

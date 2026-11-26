@@ -1,0 +1,112 @@
+#include "core/DDSParser.h"
+#include "core/DDSReader.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+TEST_CASE("ParseDDSHeader decodes DX10 BC7 mip chain accurately", "[dds]")
+{
+    const auto hdrBytes = stt::BuildDX10DDSHeader(4096, 4096, 13, DXGI_FORMAT_BC7_UNORM_SRGB);
+    std::string err;
+    const auto parsed = stt::ParseDDSHeader(hdrBytes, &err);
+    REQUIRE(parsed.has_value());
+    REQUIRE(err.empty());
+    REQUIRE(parsed->width == 4096);
+    REQUIRE(parsed->height == 4096);
+    REQUIRE(parsed->mipCount == 13);
+    REQUIRE(parsed->format == DXGI_FORMAT_BC7_UNORM_SRGB);
+    REQUIRE(parsed->pixelDataOffset == 148);
+    REQUIRE(parsed->mips.size() == 13);
+
+    // Mip 0: 4096x4096 BC7 = 1024*1024 blocks * 16 bytes = 16 MiB
+    REQUIRE(parsed->mips[0].byteOffset == 148);
+    REQUIRE(parsed->mips[0].rowPitch == 16384);
+    REQUIRE(parsed->mips[0].byteSize == 16ULL * 1024 * 1024);
+
+    // Mip 1: 2048x2048 BC7 = 4 MiB immediately after Mip 0
+    REQUIRE(parsed->mips[1].byteOffset == 148 + 16ULL * 1024 * 1024);
+    REQUIRE(parsed->mips[1].byteSize == 4ULL * 1024 * 1024);
+
+    // Smallest mips (2x2 and 1x1) occupy 1 BC7 block (16 bytes) each
+    REQUIRE(parsed->mips[11].width == 2);
+    REQUIRE(parsed->mips[11].byteSize == 16);
+    REQUIRE(parsed->mips[12].width == 1);
+    REQUIRE(parsed->mips[12].byteSize == 16);
+
+    REQUIRE(stt::AreFormatsCompatible(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB));
+    REQUIRE(stt::AreFormatsCompatible(DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM));
+    REQUIRE_FALSE(stt::AreFormatsCompatible(DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM));
+}
+
+TEST_CASE("ParseDDSHeader decodes legacy DXT1 header", "[dds]")
+{
+    std::vector<std::uint8_t> buf(128, 0);
+    std::memcpy(buf.data(), "DDS ", 4);
+    const std::uint32_t hdrSize = 124;
+    const std::uint32_t height = 1024;
+    const std::uint32_t width = 1024;
+    const std::uint32_t mips = 11;
+    const std::uint32_t pfSize = 32;
+    const std::uint32_t pfFlags = 0x4u; // DDPF_FOURCC
+    std::memcpy(buf.data() + 4, &hdrSize, 4);
+    std::memcpy(buf.data() + 12, &height, 4);
+    std::memcpy(buf.data() + 16, &width, 4);
+    std::memcpy(buf.data() + 28, &mips, 4);
+    std::memcpy(buf.data() + 76, &pfSize, 4);
+    std::memcpy(buf.data() + 80, &pfFlags, 4);
+    std::memcpy(buf.data() + 84, "DXT1", 4);
+
+    const auto parsed = stt::ParseDDSHeader(buf);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->format == DXGI_FORMAT_BC1_UNORM);
+    REQUIRE(parsed->pixelDataOffset == 128);
+    REQUIRE(parsed->mips[0].byteSize == 512ULL * 1024); // 1024x1024 BC1 = 0.5 MiB
+}
+
+TEST_CASE("ParseDDSHeader rejects corrupt buffers", "[dds]")
+{
+    std::vector<std::uint8_t> bad(64, 0);
+    std::string err;
+    REQUIRE_FALSE(stt::ParseDDSHeader(bad, &err).has_value());
+    REQUIRE_FALSE(err.empty());
+}
+
+TEST_CASE("DiskDDSFileReader reads partial mip slices accurately", "[dds]")
+{
+    const auto tempDir = std::filesystem::temp_directory_path() / "stt_dds_reader_test";
+    std::filesystem::create_directories(tempDir);
+    const auto filePath = tempDir / "test_rgba.dds";
+
+    const auto hdrBytes = stt::BuildDX10DDSHeader(64, 64, 7, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto parsed = stt::ParseDDSHeader(hdrBytes);
+    REQUIRE(parsed.has_value());
+
+    {
+        std::ofstream out(filePath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdrBytes.data()), static_cast<std::streamsize>(hdrBytes.size()));
+        for (std::uint32_t m = 0; m < parsed->mipCount; ++m) {
+            std::vector<std::uint8_t> mipData(static_cast<std::size_t>(parsed->mips[m].byteSize), static_cast<std::uint8_t>(0x10 + m));
+            out.write(reinterpret_cast<const char*>(mipData.data()), static_cast<std::streamsize>(mipData.size()));
+        }
+    }
+
+    stt::DiskDDSFileReader reader(tempDir);
+    const auto readHdr = reader.ReadHeader("test_rgba.dds");
+    REQUIRE(readHdr.has_value());
+    REQUIRE(readHdr->width == 64);
+
+    std::vector<stt::ReadMipPayload> payloads;
+    REQUIRE(reader.ReadMips("test_rgba.dds", *readHdr, 1, 3, payloads));
+    REQUIRE(payloads.size() == 3);
+    REQUIRE(payloads[0].mipIndex == 1);
+    REQUIRE(payloads[0].bytes.front() == 0x11);
+    REQUIRE(payloads[1].mipIndex == 2);
+    REQUIRE(payloads[1].bytes.front() == 0x12);
+    REQUIRE(payloads[2].mipIndex == 3);
+    REQUIRE(payloads[2].bytes.front() == 0x13);
+
+    std::filesystem::remove_all(tempDir);
+}

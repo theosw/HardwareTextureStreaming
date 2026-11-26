@@ -1,0 +1,7 @@
+out/
+build/
+.vs/
+.dependencies/
+*.user
+*.suo
+*.log

@@ -1,0 +1,191 @@
+#include "core/Config.h"
+
+#include <SimpleIni.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <sstream>
+
+namespace stt
+{
+    namespace
+    {
+        std::string Trim(std::string_view sv)
+        {
+            std::size_t first = 0;
+            while (first < sv.size() && std::isspace(static_cast<unsigned char>(sv[first]))) {
+                ++first;
+            }
+            std::size_t last = sv.size();
+            while (last > first && std::isspace(static_cast<unsigned char>(sv[last - 1]))) {
+                --last;
+            }
+            return std::string(sv.substr(first, last - first));
+        }
+
+        std::uint32_t ParseUIntOrHex(const char* value, std::uint32_t fallback)
+        {
+            if (!value || !*value) {
+                return fallback;
+            }
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(value, &end, 0);
+            if (end == value) {
+                return fallback;
+            }
+            return static_cast<std::uint32_t>(parsed);
+        }
+
+        std::vector<std::string> ParseExclusions(const char* raw)
+        {
+            std::vector<std::string> out;
+            if (!raw) {
+                return out;
+            }
+            std::string_view sv(raw);
+            std::size_t pos = 0;
+            while (pos < sv.size()) {
+                const auto sep = sv.find_first_of(";,", pos);
+                const auto token = (sep == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, sep - pos);
+                auto normalized = NormalizeTexturePath(Trim(token));
+                if (!normalized.empty()) {
+                    out.push_back(std::move(normalized));
+                }
+                if (sep == std::string_view::npos) {
+                    break;
+                }
+                pos = sep + 1;
+            }
+            return out;
+        }
+
+        void PopulateConfig(const CSimpleIniA& ini, Config& cfg)
+        {
+            cfg.enabled = ini.GetBoolValue("General", "Enabled", cfg.enabled);
+            cfg.logLevel = Trim(ini.GetValue("General", "LogLevel", cfg.logLevel.c_str()));
+            std::transform(cfg.logLevel.begin(), cfg.logLevel.end(), cfg.logLevel.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            cfg.statsIntervalSeconds = std::clamp(
+                ini.GetDoubleValue("General", "StatsIntervalSeconds", cfg.statsIntervalSeconds), 0.0, 3600.0);
+
+            cfg.poolBudgetMB = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("TilePool", "PoolBudgetMB", static_cast<long>(cfg.poolBudgetMB)), 0L, 32768L));
+            const auto rawChunk = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("TilePool", "ChunkSizeMB", static_cast<long>(cfg.chunkSizeMB)), 16L, 512L));
+            cfg.chunkSizeMB = std::max<std::uint32_t>(16u, (rawChunk / 16u) * 16u);
+
+            cfg.minStreamDimension = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "MinStreamDimension", static_cast<long>(cfg.minStreamDimension)), 256L, 16384L));
+            cfg.minResidentDimension = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "MinResidentDimension", static_cast<long>(cfg.minResidentDimension)), 64L, 2048L));
+            cfg.maxResidentDimension = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "MaxResidentDimension", static_cast<long>(cfg.maxResidentDimension)), 0L, 16384L));
+
+            cfg.safetyMultiplier = static_cast<float>(std::clamp(
+                ini.GetDoubleValue("Streaming", "SafetyMultiplier", cfg.safetyMultiplier), 0.5, 4.0));
+            cfg.lodBias = static_cast<float>(std::clamp(
+                ini.GetDoubleValue("Streaming", "LodBias", cfg.lodBias), -4.0, 4.0));
+            cfg.fadeDurationMs = static_cast<float>(std::clamp(
+                ini.GetDoubleValue("Streaming", "FadeDurationMs", cfg.fadeDurationMs), 0.0, 2000.0));
+            cfg.evictDelaySeconds = std::clamp(
+                ini.GetDoubleValue("Streaming", "EvictDelaySeconds", cfg.evictDelaySeconds), 0.25, 120.0);
+            cfg.uploadBudgetMBPerFrame = std::clamp(
+                ini.GetDoubleValue("Streaming", "UploadBudgetMBPerFrame", cfg.uploadBudgetMBPerFrame), 0.5, 128.0);
+            cfg.sceneScanBudgetMs = std::clamp(
+                ini.GetDoubleValue("Streaming", "SceneScanBudgetMs", cfg.sceneScanBudgetMs), 0.05, 10.0);
+            cfg.workerThreads = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "WorkerThreads", static_cast<long>(cfg.workerThreads)), 1L, 8L));
+            cfg.verifyDdsBeforeEvict = ini.GetBoolValue("Streaming", "VerifyDdsBeforeEvict", cfg.verifyDdsBeforeEvict);
+
+            if (const char* exclusions = ini.GetValue("Exclusions", "PathSubstrings", nullptr)) {
+                cfg.exclusionSubstrings = ParseExclusions(exclusions);
+            }
+
+            cfg.compatibilityProbeOnly = ini.GetBoolValue("Debug", "CompatibilityProbeOnly", cfg.compatibilityProbeOnly);
+            cfg.toggleHotkey = ParseUIntOrHex(ini.GetValue("Debug", "ToggleHotkey", nullptr), cfg.toggleHotkey);
+            cfg.fadeTestHotkey = ParseUIntOrHex(ini.GetValue("Debug", "FadeTestHotkey", nullptr), cfg.fadeTestHotkey);
+        }
+    }
+
+    std::string NormalizeTexturePath(std::string_view rawPath)
+    {
+        std::string out;
+        out.reserve(rawPath.size());
+        bool prevSlash = false;
+        for (char ch : rawPath) {
+            if (ch == '/' || ch == '\\') {
+                if (!prevSlash) {
+                    out.push_back('\\');
+                    prevSlash = true;
+                }
+            } else {
+                out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                prevSlash = false;
+            }
+        }
+        // Strip leading "data\" if present so paths consistently start with "textures\..."
+        constexpr std::string_view kDataPrefix = "data\\";
+        if (out.size() >= kDataPrefix.size() && out.compare(0, kDataPrefix.size(), kDataPrefix) == 0) {
+            out.erase(0, kDataPrefix.size());
+        }
+        return out;
+    }
+
+    bool Config::IsExcludedPath(std::string_view path) const
+    {
+        if (path.empty()) {
+            return false;
+        }
+        const std::string norm = NormalizeTexturePath(path);
+        for (const auto& sub : exclusionSubstrings) {
+            if (!sub.empty() && norm.find(sub) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Config LoadConfigFromFile(const std::filesystem::path& iniPath, std::string* warningOut)
+    {
+        Config cfg;
+        CSimpleIniA ini;
+        ini.SetUnicode();
+        const SI_Error rc = ini.LoadFile(iniPath.c_str());
+        if (rc < 0) {
+            if (warningOut) {
+                *warningOut = "Could not load INI file '" + iniPath.string() + "' (rc=" + std::to_string(rc) + "); using defaults";
+            }
+            return cfg;
+        }
+        PopulateConfig(ini, cfg);
+        return cfg;
+    }
+
+    Config LoadConfigFromString(std::string_view iniText, std::string* warningOut)
+    {
+        Config cfg;
+        CSimpleIniA ini;
+        ini.SetUnicode();
+        const SI_Error rc = ini.LoadData(iniText.data(), iniText.size());
+        if (rc < 0) {
+            if (warningOut) {
+                *warningOut = "Could not parse INI string (rc=" + std::to_string(rc) + "); using defaults";
+            }
+            return cfg;
+        }
+        PopulateConfig(ini, cfg);
+        return cfg;
+    }
+
+    std::uint32_t ComputeAutoPoolBudgetMB(std::uint64_t dedicatedVramBytes)
+    {
+        if (dedicatedVramBytes == 0) {
+            return 1024;
+        }
+        const double totalMB = static_cast<double>(dedicatedVramBytes) / (1024.0 * 1024.0);
+        const auto rawTarget = static_cast<std::uint32_t>(totalMB * 0.35);
+        const auto clamped = std::clamp<std::uint32_t>(rawTarget, 512u, 4096u);
+        return (clamped / 64u) * 64u;
+    }
+}

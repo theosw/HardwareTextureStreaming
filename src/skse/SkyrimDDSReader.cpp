@@ -1,0 +1,121 @@
+#include "skse/SkyrimDDSReader.h"
+
+#include <array>
+#include <limits>
+
+namespace stt::skse
+{
+    namespace
+    {
+        bool ReadExact(RE::BSResourceNiBinaryStream& stream, std::uint8_t* dst, std::size_t count)
+        {
+            std::size_t remaining = count;
+            std::uint8_t* cursor = dst;
+            while (remaining > 0) {
+                const auto chunk = static_cast<std::uint32_t>(std::min<std::size_t>(remaining, 16u * 1024u * 1024u));
+                if (!stream.read(cursor, chunk)) {
+                    return false;
+                }
+                cursor += chunk;
+                remaining -= chunk;
+            }
+            return true;
+        }
+    }
+
+    std::optional<DDSHeaderInfo> SkyrimDDSFileReader::ReadHeader(
+        std::string_view normalizedPath,
+        std::string* errorOut)
+    {
+        if (normalizedPath.empty()) {
+            if (errorOut) *errorOut = "Empty DDS path";
+            return std::nullopt;
+        }
+
+        const std::string pathStr(normalizedPath);
+        RE::BSResourceNiBinaryStream stream(pathStr);
+        if (!stream.good()) {
+            if (errorOut) *errorOut = "BSResource stream failed to open: " + pathStr;
+            return std::nullopt;
+        }
+
+        std::array<std::uint8_t, kDDSHeaderMaxBytes> buf{};
+        // Read legacy 128-byte header first; only read the 20-byte DX10 extension if FourCC == 'DX10'.
+        if (!ReadExact(stream, buf.data(), 128)) {
+            if (errorOut) *errorOut = "Short read on 128-byte DDS header: " + pathStr;
+            return std::nullopt;
+        }
+
+        std::uint32_t fourCC = 0;
+        std::memcpy(&fourCC, buf.data() + 84, sizeof(fourCC));
+        constexpr std::uint32_t kDX10 =
+            static_cast<std::uint32_t>('D') |
+            (static_cast<std::uint32_t>('X') << 8) |
+            (static_cast<std::uint32_t>('1') << 16) |
+            (static_cast<std::uint32_t>('0') << 24);
+
+        std::size_t headerLen = 128;
+        if (fourCC == kDX10) {
+            if (!ReadExact(stream, buf.data() + 128, 20)) {
+                if (errorOut) *errorOut = "Short read on DX10 header: " + pathStr;
+                return std::nullopt;
+            }
+            headerLen = 148;
+        }
+
+        return ParseDDSHeader(std::span<const std::uint8_t>(buf.data(), headerLen), errorOut);
+    }
+
+    bool SkyrimDDSFileReader::ReadMips(
+        std::string_view normalizedPath,
+        const DDSHeaderInfo& header,
+        std::uint32_t firstMip,
+        std::uint32_t lastMipInclusive,
+        std::vector<ReadMipPayload>& outPayloads,
+        std::string* errorOut)
+    {
+        outPayloads.clear();
+        if (firstMip > lastMipInclusive || lastMipInclusive >= header.mips.size()) {
+            if (errorOut) *errorOut = "Requested mip range out of bounds";
+            return false;
+        }
+
+        const std::string pathStr(normalizedPath);
+        RE::BSResourceNiBinaryStream stream(pathStr);
+        if (!stream.good()) {
+            if (errorOut) *errorOut = "BSResource stream failed to open: " + pathStr;
+            return false;
+        }
+
+        const std::uint64_t targetOffset = header.mips[firstMip].byteOffset;
+        if (targetOffset > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            if (errorOut) *errorOut = "DDS mip offset exceeds 32-bit BSResource seek limit";
+            return false;
+        }
+        if (targetOffset > 0) {
+            stream.seek(static_cast<std::int32_t>(targetOffset));
+            if (stream.tell() != static_cast<std::uint32_t>(targetOffset)) {
+                if (errorOut) *errorOut = "BSResource seek did not reach expected mip offset";
+                return false;
+            }
+        }
+
+        outPayloads.reserve(lastMipInclusive - firstMip + 1);
+        for (std::uint32_t mip = firstMip; mip <= lastMipInclusive; ++mip) {
+            const auto& ml = header.mips[mip];
+            ReadMipPayload payload{};
+            payload.mipIndex = mip;
+            payload.rowPitch = ml.rowPitch;
+            payload.slicePitch = ml.slicePitch;
+            payload.bytes.resize(static_cast<std::size_t>(ml.byteSize));
+            if (!ReadExact(stream, payload.bytes.data(), payload.bytes.size())) {
+                if (errorOut) *errorOut = "Short read on DDS mip " + std::to_string(mip);
+                outPayloads.clear();
+                return false;
+            }
+            outPayloads.push_back(std::move(payload));
+        }
+
+        return true;
+    }
+}

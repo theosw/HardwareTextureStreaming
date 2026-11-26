@@ -1,0 +1,289 @@
+#pragma once
+
+#include "core/Config.h"
+#include "core/DDSParser.h"
+#include "core/DDSReader.h"
+#include "core/TilePool.h"
+
+#include <d3d11_2.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace stt
+{
+    using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(
+        ID3D11Device*,
+        const D3D11_TEXTURE2D_DESC*,
+        const D3D11_SUBRESOURCE_DATA*,
+        ID3D11Texture2D**);
+
+    struct StreamerTelemetry
+    {
+        bool tiledResourcesSupported = false;
+        D3D11_TILED_RESOURCES_TIER tiledTier = D3D11_TILED_RESOURCES_NOT_SUPPORTED;
+        bool streamingActive = true;
+
+        std::uint64_t frameIndex = 0;
+        std::uint32_t trackedTextures = 0;
+        std::uint32_t boundPathTextures = 0;
+        std::uint32_t verifiedDdsTextures = 0;
+        std::uint32_t activeFadingTextures = 0;
+        std::uint32_t pendingInitCount = 0;
+        std::uint32_t inFlightReads = 0;
+
+        std::uint64_t fullMipChainBytes = 0;   // What Skyrim would have used without streaming
+        std::uint64_t residentMipBytes = 0;    // Current logical bytes of mapped mips
+        std::uint64_t totalPromotions = 0;
+        std::uint64_t totalEvictions = 0;
+        std::uint64_t totalCreatedTiled = 0;
+        std::uint64_t totalSkipped = 0;
+
+        TilePoolStats pool{};
+    };
+
+    // Core D3D11.2 Tiled Resource texture streaming engine.
+    // Owns the TilePool, tracks all tiled textures, runs background DDS reader threads,
+    // handles smooth SetResourceMinLOD fades, and reclaims tiles safely on texture destruction.
+    class TiledTextureManager
+    {
+    public:
+        TiledTextureManager();
+        ~TiledTextureManager();
+
+        TiledTextureManager(const TiledTextureManager&) = delete;
+        TiledTextureManager& operator=(const TiledTextureManager&) = delete;
+
+        // Initializes the manager on a live D3D11 device + immediate context.
+        // Returns true if D3D11.2 tiled resources are supported and active.
+        bool Initialize(
+            ID3D11Device* device,
+            ID3D11DeviceContext* immediateContext,
+            const Config& config,
+            std::shared_ptr<IDDSFileReader> reader);
+
+        void Shutdown();
+
+        // Intercepts CreateTexture2D. Returns true if the texture was created as a tiled resource
+        // (and *ppTexture2D was populated); returns false if caller should invoke original CreateTexture2D.
+        bool TryCreateTiledTexture(
+            CreateTexture2DFn originalCreateTexture2D,
+            ID3D11Device* device,
+            const D3D11_TEXTURE2D_DESC* desc,
+            const D3D11_SUBRESOURCE_DATA* initialData,
+            ID3D11Texture2D** ppTexture2D,
+            std::string_view knownDdsPath = {});
+
+        // Associates a Skyrim DDS asset path with an already-tracked tiled texture.
+        // Safe to call repeatedly from the scene scanner; binds once per texture.
+        void BindTexturePath(ID3D11Texture2D* texture, std::string_view rawDdsPath);
+
+        // Records screen-space texel demand for a texture during a scene-scan pass.
+        // If pinnedFullRes is true (e.g. inventory 3D preview), demands Mip 0 immediately.
+        void RecordDemand(
+            ID3D11Texture2D* texture,
+            float requiredPixels,
+            float priority,
+            bool pinnedFullRes = false);
+
+        // Marks completion of one full scene-scan pass so cold textures can age toward eviction.
+        void EndSceneScanPass();
+
+        // Executes render-thread work once per frame (inside BSGraphics::Renderer::Begin or test loop):
+        // - drains newly created off-thread tiled textures
+        // - reclaims 3-frame-fenced freed tiles
+        // - applies completed async DDS mip uploads within UploadBudgetMBPerFrame
+        // - smoothly interpolates SetResourceMinLOD
+        // - evicts cold/over-budget top mips
+        // - queues highest-priority async DDS promotion reads
+        void TickRenderThread(double deltaSeconds);
+
+        // A/B debug toggles.
+        void SetStreamingEnabled(bool enabled);
+        [[nodiscard]] bool IsStreamingEnabled() const noexcept;
+        void TriggerFadeTestSweep();
+
+        [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
+        [[nodiscard]] StreamerTelemetry GetTelemetry() const;
+        [[nodiscard]] std::optional<float> GetTextureCurrentMinLod(ID3D11Texture2D* texture) const;
+        [[nodiscard]] std::optional<std::uint32_t> GetTextureMappedTopMip(ID3D11Texture2D* texture) const;
+
+        // Marks the current thread as the render thread (used by Initialize and hooks).
+        void SetRenderThreadId(std::uint32_t threadId) noexcept { m_renderThreadId.store(threadId, std::memory_order_relaxed); }
+
+    private:
+        struct LifetimeHub
+        {
+            std::mutex mutex;
+            std::vector<std::uint64_t> destroyedIds;
+            bool managerAlive = true;
+        };
+
+        struct MipState
+        {
+            D3D11_SUBRESOURCE_TILING tiling{};
+            TileAllocation allocation{};
+            bool mapped = false;
+        };
+
+        struct InitialMipUpload
+        {
+            std::uint32_t mipIndex = 0;
+            std::uint32_t rowPitch = 0;
+            std::uint32_t slicePitch = 0;
+            std::vector<std::uint8_t> bytes;
+        };
+
+        struct PendingInit
+        {
+            std::uint64_t entryId = 0;
+            std::uint32_t initialTopMip = 0;
+            std::vector<InitialMipUpload> mips;
+        };
+
+        struct ReadRequest
+        {
+            std::uint64_t entryId = 0;
+            std::string ddsPath;
+            DDSHeaderInfo ddsHeader;
+            std::uint32_t firstMip = 0;
+            std::uint32_t lastMip = 0;
+            float priority = 0.0f;
+            bool verifyHeaderOnly = false;
+            std::uint32_t expectedWidth = 0;
+            std::uint32_t expectedHeight = 0;
+            std::uint32_t expectedMips = 0;
+            DXGI_FORMAT expectedFormat = DXGI_FORMAT_UNKNOWN;
+        };
+
+        struct CompletedRead
+        {
+            std::uint64_t entryId = 0;
+            bool headerVerifyOnly = false;
+            bool success = false;
+            DDSHeaderInfo verifiedHeader{};
+            std::vector<ReadMipPayload> payloads;
+            std::string error;
+        };
+
+        struct TiledTextureEntry
+        {
+            std::uint64_t id = 0;
+            ID3D11Texture2D* texture = nullptr; // Non-owning; guarded by DestroySentinel
+            std::atomic<bool> destroyed{ false };
+
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            std::uint32_t mipLevels = 0;
+            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+            std::uint64_t fullChainBytes = 0;
+
+            D3D11_PACKED_MIP_DESC packedMipDesc{};
+            TileAllocation packedTailAllocation{};
+            bool packedTailMapped = false;
+
+            std::vector<MipState> standardMips; // Size == packedMipDesc.NumStandardMips
+
+            std::uint32_t alwaysResidentMip = 0; // Coarsest standard mip always kept mapped (or NumStandardMips for tail-only)
+            std::uint32_t minAllowedMip = 0;     // Respects MaxResidentDimension if set
+            std::uint32_t mappedTopMip = 0;      // Finest mip currently mapped & populated
+            std::uint32_t targetMip = 0;         // Desired finest mip
+            float currentMinLod = 0.0f;          // Current float MinLOD sent to D3D11
+            bool initializedOnGpu = false;
+
+            std::string ddsPath;
+            bool excluded = false;
+            bool ddsVerifyRequested = false;
+            bool ddsVerified = false;
+            bool ddsVerifyFailed = false;
+            DDSHeaderInfo ddsHeader{};
+
+            // Demand tracking (accumulated across a scene pass)
+            float passMaxRequiredPx = 0.0f;
+            float passMaxPriority = 0.0f;
+            bool passPinnedFullRes = false;
+            bool seenThisPass = false;
+            double lastNeededHighTime = 0.0;
+            bool readInFlight = false;
+            std::uint32_t requestedTopMip = 0;
+        };
+
+        [[nodiscard]] bool IsCandidateDesc(const D3D11_TEXTURE2D_DESC& desc) const noexcept;
+        [[nodiscard]] std::uint32_t ComputeAlwaysResidentMip(
+            std::uint32_t width,
+            std::uint32_t height,
+            std::uint32_t numStandardMips) const noexcept;
+        [[nodiscard]] std::uint32_t ComputeMinAllowedMip(
+            std::uint32_t width,
+            std::uint32_t height,
+            std::uint32_t alwaysResidentMip) const noexcept;
+
+        bool InitializeEntryOnGpu(TiledTextureEntry& entry, const PendingInit& init);
+        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation);
+        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation);
+        void UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
+        bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
+        bool EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId);
+
+        void ProcessDestroyedEntries();
+        void DrainPendingInits();
+        void ApplyCompletedReads();
+        void AdvanceMinLodFades(double deltaSeconds);
+        void EvaluateEvictions();
+        void DispatchReadRequests();
+
+        void WorkerLoop();
+        void AttachDestroySentinel(ID3D11Texture2D* tex, std::uint64_t entryId);
+
+        Microsoft::WRL::ComPtr<ID3D11Device2> m_device2;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext2> m_context2;
+        Config m_config{};
+        std::shared_ptr<IDDSFileReader> m_reader;
+        TilePool m_tilePool;
+
+        bool m_supported = false;
+        D3D11_TILED_RESOURCES_TIER m_tiledTier = D3D11_TILED_RESOURCES_NOT_SUPPORTED;
+        std::atomic<bool> m_streamingEnabled{ true };
+        std::atomic<std::uint32_t> m_renderThreadId{ 0 };
+        std::atomic<bool> m_shutdown{ false };
+
+        std::shared_ptr<LifetimeHub> m_lifetimeHub;
+
+        mutable std::mutex m_entriesMutex;
+        std::uint64_t m_nextEntryId = 1;
+        std::unordered_map<std::uint64_t, std::unique_ptr<TiledTextureEntry>> m_entries;
+        std::unordered_map<ID3D11Texture2D*, std::uint64_t> m_ptrToId;
+
+        mutable std::mutex m_pendingInitMutex;
+        std::deque<PendingInit> m_pendingInits;
+
+        // Async worker pool
+        std::mutex m_workerMutex;
+        std::condition_variable m_workerCv;
+        std::vector<ReadRequest> m_readQueue;
+        std::vector<std::thread> m_workers;
+
+        std::mutex m_completedMutex;
+        std::deque<CompletedRead> m_completedReads;
+
+        std::uint64_t m_frameIndex = 0;
+        double m_elapsedSeconds = 0.0;
+        std::atomic<std::uint64_t> m_totalPromotions{ 0 };
+        std::atomic<std::uint64_t> m_totalEvictions{ 0 };
+        std::atomic<std::uint64_t> m_totalCreatedTiled{ 0 };
+        std::atomic<std::uint64_t> m_totalSkipped{ 0 };
+    };
+}
