@@ -34,6 +34,11 @@ namespace stt
 
         explicit LoadPathCache(std::size_t maxEntries = kDefaultMaxEntries);
 
+        // Associates an open BSResource::Stream pointer with its asset path captured at
+        // DoCreateStream time (needed for embedNames=false BSAs where Stream::DoGetName is empty).
+        void RegisterStreamPath(const void* streamId, std::string_view rawPath);
+        [[nodiscard]] std::string LookupStreamPath(const void* streamId) const;
+
         // Observes a stream read buffer. Only parses headers and invokes resolvePath when
         // the buffer starts with the 'DDS ' magic (or continues a split header/mip-0 read
         // on the same stream on the same thread).
@@ -98,6 +103,9 @@ namespace stt
         mutable std::mutex m_mutex;
         std::unordered_map<Fingerprint, CapturedDds, FingerprintHash> m_map;
         std::deque<Fingerprint> m_fifo;
+        mutable std::mutex m_streamMutex;
+        std::unordered_map<const void*, std::string> m_streamPaths;
+        std::deque<const void*> m_streamFifo;
         std::atomic<std::uint64_t> m_observedDds{ 0 };
         std::atomic<std::uint64_t> m_parseFailures{ 0 };
         mutable std::atomic<std::uint64_t> m_lookupHits{ 0 };

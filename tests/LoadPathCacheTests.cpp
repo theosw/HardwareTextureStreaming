@@ -92,4 +92,10 @@ TEST_CASE("LoadPathCache captures split DX10 header + mip0 reads and ignores non
     const auto hit4 = cache.Lookup(1024, 1024, 11, DXGI_FORMAT_BC3_UNORM_SRGB, mip0b.data(), mip0b.size());
     REQUIRE(hit4.has_value());
     REQUIRE(hit4->normalizedPath == "textures\\clutter\\barrel01.dds");
+
+    // Stream path registration fallback (for embedNames=false BSAs where Stream::DoGetName returns empty).
+    int bsaStream = 0;
+    cache.RegisterStreamPath(&bsaStream, "Data\\Textures\\DLC02\\Armor\\StahlrimLight\\Stahlrim_Armor_Light_Male_Boots.dds");
+    REQUIRE(cache.LookupStreamPath(&bsaStream) == "textures\\dlc02\\armor\\stahlrimlight\\stahlrim_armor_light_male_boots.dds");
+    REQUIRE(cache.LookupStreamPath(&split4Stream).empty());
 }

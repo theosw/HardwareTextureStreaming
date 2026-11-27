@@ -51,6 +51,40 @@ namespace stt
     {
     }
 
+    void LoadPathCache::RegisterStreamPath(const void* streamId, std::string_view rawPath)
+    {
+        if (!streamId || rawPath.empty()) {
+            return;
+        }
+        std::string norm = NormalizeTexturePath(rawPath);
+        if (norm.empty()) {
+            return;
+        }
+        constexpr std::size_t kMaxStreamEntries = 4096u;
+        std::scoped_lock lk(m_streamMutex);
+        const auto it = m_streamPaths.find(streamId);
+        if (it != m_streamPaths.end()) {
+            it->second = std::move(norm);
+            return;
+        }
+        if (m_streamFifo.size() >= kMaxStreamEntries) {
+            m_streamPaths.erase(m_streamFifo.front());
+            m_streamFifo.pop_front();
+        }
+        m_streamFifo.push_back(streamId);
+        m_streamPaths.emplace(streamId, std::move(norm));
+    }
+
+    std::string LoadPathCache::LookupStreamPath(const void* streamId) const
+    {
+        if (!streamId) {
+            return {};
+        }
+        std::scoped_lock lk(m_streamMutex);
+        const auto it = m_streamPaths.find(streamId);
+        return (it != m_streamPaths.end()) ? it->second : std::string{};
+    }
+
     void LoadPathCache::InsertEntry(
         const DDSHeaderInfo& header,
         std::string normalizedPath,
@@ -252,8 +286,15 @@ namespace stt
 
     void LoadPathCache::Clear()
     {
-        std::scoped_lock lk(m_mutex);
-        m_map.clear();
-        m_fifo.clear();
+        {
+            std::scoped_lock lk(m_mutex);
+            m_map.clear();
+            m_fifo.clear();
+        }
+        {
+            std::scoped_lock lk(m_streamMutex);
+            m_streamPaths.clear();
+            m_streamFifo.clear();
+        }
     }
 }

@@ -19,7 +19,9 @@ namespace stt::skse
         std::atomic<std::uint32_t> g_loggedLooseSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedArchiveSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedCompressedSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedFallbackSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedAsyncSamples{ 0 };
+        std::atomic<std::uint64_t> g_unnamedDdsStreamCount{ 0 };
         std::atomic<std::uint64_t> g_asyncDdsCreateCount{ 0 };
 
         using DoReadFn = RE::BSResource::ErrorCode (*)(
@@ -27,6 +29,17 @@ namespace stt::skse
             void*,
             std::uint64_t,
             std::uint64_t&);
+
+        using DoCloneFn = void (*)(
+            const RE::BSResource::Stream*,
+            RE::BSTSmartPointer<RE::BSResource::Stream>&);
+
+        using DoCreateStreamFn = RE::BSResource::ErrorCode (*)(
+            RE::BSResource::Location*,
+            const char*,
+            RE::BSTSmartPointer<RE::BSResource::Stream>&,
+            RE::BSResource::Location*&,
+            bool);
 
         using DoCreateAsyncStreamFn = RE::BSResource::ErrorCode (*)(
             RE::BSResource::Location*,
@@ -38,6 +51,11 @@ namespace stt::skse
         DoReadFn g_origLooseDoRead = nullptr;
         DoReadFn g_origArchiveDoRead = nullptr;
         DoReadFn g_origCompressedArchiveDoRead = nullptr;
+        DoCloneFn g_origArchiveDoClone = nullptr;
+        DoCloneFn g_origCompressedArchiveDoClone = nullptr;
+        DoCreateStreamFn g_origGlobalDoCreateStream = nullptr;
+        DoCreateStreamFn g_origGlobalPathsDoCreateStream = nullptr;
+        DoCreateStreamFn g_origLocationTreeDoCreateStream = nullptr;
         DoCreateAsyncStreamFn g_origGlobalDoCreateAsyncStream = nullptr;
         DoCreateAsyncStreamFn g_origLooseLocDoCreateAsyncStream = nullptr;
 
@@ -72,17 +90,32 @@ namespace stt::skse
                 static_cast<std::size_t>(bytesRead),
                 [self, sourceKind, &sampleCounter]() -> std::string {
                     RE::BSFixedString name;
-                    if (!self->DoGetName(name) || name.empty()) {
-                        return {};
-                    }
-                    std::string s(name.c_str(), name.size());
-                    if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
-                        const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
-                        if (idx < 4u) {
-                            logger::info("[BSResourceHooks] Captured {} DDS sample: '{}'", sourceKind, s);
+                    if (self->DoGetName(name) && !name.empty()) {
+                        std::string s(name.c_str(), name.size());
+                        if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
+                            const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
+                            if (idx < 4u) {
+                                logger::info("[BSResourceHooks] Captured {} DDS sample: '{}'", sourceKind, s);
+                            }
                         }
+                        return s;
                     }
-                    return s;
+
+                    // Fallback for embedNames=false BSAs (e.g. vanilla Skyrim - Textures*.bsa and most mod BSAs)
+                    // where ArchiveStream::DoGetName returns empty even though DoCreateStream received a_path.
+                    std::string mapped = g_loadPathCache.LookupStreamPath(self);
+                    if (!mapped.empty()) {
+                        if (g_loggedFallbackSamples.load(std::memory_order_relaxed) < 6u) {
+                            const auto idx = g_loggedFallbackSamples.fetch_add(1, std::memory_order_relaxed);
+                            if (idx < 6u) {
+                                logger::info("[BSResourceHooks] Captured {} DDS (via DoCreateStream): '{}'", sourceKind, mapped);
+                            }
+                        }
+                        return mapped;
+                    }
+
+                    g_unnamedDdsStreamCount.fetch_add(1, std::memory_order_relaxed);
+                    return {};
                 });
         }
 
@@ -121,6 +154,79 @@ namespace stt::skse
             const auto err = g_origCompressedArchiveDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
                 HandleObservedRead(self, "CompressedArchive", g_loggedCompressedSamples, a_buffer, a_read);
+            }
+            return err;
+        }
+
+        void hk_ArchiveDoClone(
+            const RE::BSResource::Stream* self,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_out)
+        {
+            g_origArchiveDoClone(self, a_out);
+            if (!t_inInternalDdsRead && self && a_out) {
+                if (const auto mapped = g_loadPathCache.LookupStreamPath(self); !mapped.empty()) {
+                    g_loadPathCache.RegisterStreamPath(a_out.get(), mapped);
+                }
+            }
+        }
+
+        void hk_CompressedArchiveDoClone(
+            const RE::BSResource::Stream* self,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_out)
+        {
+            g_origCompressedArchiveDoClone(self, a_out);
+            if (!t_inInternalDdsRead && self && a_out) {
+                if (const auto mapped = g_loadPathCache.LookupStreamPath(self); !mapped.empty()) {
+                    g_loadPathCache.RegisterStreamPath(a_out.get(), mapped);
+                }
+            }
+        }
+
+        void RecordCreatedStream(const char* a_path, const RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream)
+        {
+            if (!t_inInternalDdsRead && a_stream && EndsWithDdsIgnoreCase(a_path)) {
+                g_loadPathCache.RegisterStreamPath(a_stream.get(), a_path);
+            }
+        }
+
+        RE::BSResource::ErrorCode hk_GlobalDoCreateStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origGlobalDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone) {
+                RecordCreatedStream(a_path, a_stream);
+            }
+            return err;
+        }
+
+        RE::BSResource::ErrorCode hk_GlobalPathsDoCreateStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origGlobalPathsDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone) {
+                RecordCreatedStream(a_path, a_stream);
+            }
+            return err;
+        }
+
+        RE::BSResource::ErrorCode hk_LocationTreeDoCreateStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origLocationTreeDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone) {
+                RecordCreatedStream(a_path, a_stream);
             }
             return err;
         }
@@ -242,8 +348,10 @@ namespace stt::skse
             return;
         }
 
-        constexpr std::size_t kDoReadVFuncIndex = 0x06;
+        constexpr std::size_t kDoCreateStreamVFuncIndex = 0x03;
         constexpr std::size_t kDoCreateAsyncStreamVFuncIndex = 0x04;
+        constexpr std::size_t kDoCloneVFuncIndex = 0x05;
+        constexpr std::size_t kDoReadVFuncIndex = 0x06;
 
         // On AE 1.6.x, LooseFileStream inherits a virtual LooseFileStreamBase at VTABLE[0],
         // so the BSResource::Stream vtable (with DoRead at 0x06 and DoGetName at 0x0A) is VTABLE[1].
@@ -258,18 +366,34 @@ namespace stt::skse
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::ArchiveStream::VTABLE[0] };
+            g_origArchiveDoClone = reinterpret_cast<DoCloneFn>(
+                vtbl.write_vfunc(kDoCloneVFuncIndex, &hk_ArchiveDoClone));
             g_origArchiveDoRead = reinterpret_cast<DoReadFn>(
                 vtbl.write_vfunc(kDoReadVFuncIndex, &hk_ArchiveDoRead));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::CompressedArchiveStream::VTABLE[0] };
+            g_origCompressedArchiveDoClone = reinterpret_cast<DoCloneFn>(
+                vtbl.write_vfunc(kDoCloneVFuncIndex, &hk_CompressedArchiveDoClone));
             g_origCompressedArchiveDoRead = reinterpret_cast<DoReadFn>(
                 vtbl.write_vfunc(kDoReadVFuncIndex, &hk_CompressedArchiveDoRead));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalLocations::VTABLE[0] };
+            g_origGlobalDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
+                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalDoCreateStream));
             g_origGlobalDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
                 vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream));
+        }
+        {
+            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalPaths::VTABLE[0] };
+            g_origGlobalPathsDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
+                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalPathsDoCreateStream));
+        }
+        {
+            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LocationTree::VTABLE[0] };
+            g_origLocationTreeDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
+                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_LocationTreeDoCreateStream));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LooseFileLocation::VTABLE[0] };
@@ -279,7 +403,7 @@ namespace stt::skse
 
         g_hooksInstalled = true;
         logger::info(
-            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream::DoRead + GlobalLocations/LooseFileLocation::DoCreateAsyncStream",
+            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream (DoRead+DoClone) + GlobalLocations/GlobalPaths/LocationTree (DoCreateStream)",
             REL::Module::IsAE() ? 1 : 0);
     }
 
@@ -321,6 +445,11 @@ namespace stt::skse
     std::uint64_t GetLoadPathParseFailCount() noexcept
     {
         return g_loadPathCache.ParseFailCount();
+    }
+
+    std::uint64_t GetUnnamedDdsStreamCount() noexcept
+    {
+        return g_unnamedDdsStreamCount.load(std::memory_order_relaxed);
     }
 
     std::uint64_t GetAsyncDdsCreateCount() noexcept

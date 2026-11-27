@@ -34,5 +34,6 @@ namespace stt::skse
     [[nodiscard]] std::uint64_t GetLoadPathObservedCount() noexcept;
     [[nodiscard]] std::uint64_t GetLoadPathHitCount() noexcept;
     [[nodiscard]] std::uint64_t GetLoadPathParseFailCount() noexcept;
+    [[nodiscard]] std::uint64_t GetUnnamedDdsStreamCount() noexcept;
     [[nodiscard]] std::uint64_t GetAsyncDdsCreateCount() noexcept;
 }

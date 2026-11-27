@@ -312,7 +312,7 @@ namespace stt::skse
             const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
             const double savedMB = std::max(0.0, fullMB - residentMB);
             logger::info(
-                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
+                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, unnamed={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
                 "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}, compact={}t) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
                 t.streamingActive,
@@ -322,6 +322,7 @@ namespace stt::skse
                 t.verifiedDdsTextures,
                 t.totalLoadCaptured,
                 GetLoadPathObservedCount(),
+                GetUnnamedDdsStreamCount(),
                 GetLoadPathParseFailCount(),
                 GetAsyncDdsCreateCount(),
                 t.pendingInitCount,
