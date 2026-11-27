@@ -212,6 +212,8 @@ namespace stt
                 m_completedReads.clear();
             }
 
+            m_compactScratchBuffer.Reset();
+            m_compactScratchTiles = 0;
             m_tilePool.Reset();
             m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
             m_cachedPoolBudgetTiles.store(0, std::memory_order_relaxed);
@@ -318,7 +320,8 @@ namespace stt
         const D3D11_TEXTURE2D_DESC* desc,
         const D3D11_SUBRESOURCE_DATA* initialData,
         ID3D11Texture2D** ppTexture2D,
-        std::string_view knownDdsPath)
+        std::string_view knownDdsPath,
+        const DDSHeaderInfo* knownDdsHeader)
     {
         if (!originalCreateTexture2D || !device || !desc || !initialData || !ppTexture2D) {
             return false;
@@ -390,24 +393,40 @@ namespace stt
         entry->minAllowedMip = ComputeMinAllowedMip(tiledDesc.Width, tiledDesc.Height, entry->alwaysResidentMip);
         entry->lastNeededHighTime = m_elapsedSeconds;
 
-        // If a known path is provided and we can immediately verify its DDS header, we can skip uploading
-        // top mips right away (saving VRAM & upload time on load!). Otherwise start with all allowed mips
-        // resident until BindTexturePath + DDS verification completes.
+        // If a known path (and optionally already-parsed header from load-time capture) is provided,
+        // skip uploading top mips right away (saving VRAM & upload time on load!). Otherwise start with
+        // all allowed mips resident until BindTexturePath + DDS verification completes.
         std::uint32_t initialTopMip = entry->minAllowedMip;
         if (!knownDdsPath.empty()) {
             entry->ddsPath = NormalizeTexturePath(knownDdsPath);
             entry->excluded = m_config.IsExcludedPath(entry->ddsPath);
-            if (!entry->excluded && !m_config.compatibilityProbeOnly && m_reader) {
-                if (auto hdr = m_reader->ReadHeader(entry->ddsPath)) {
-                    if (hdr->width == entry->width &&
-                        hdr->height == entry->height &&
-                        hdr->mipCount == entry->mipLevels &&
-                        AreFormatsCompatible(hdr->format, entry->format)) {
-                        entry->ddsHeader = std::move(*hdr);
+            if (!entry->excluded && !m_config.compatibilityProbeOnly) {
+                if (knownDdsHeader != nullptr) {
+                    if (knownDdsHeader->width == entry->width &&
+                        knownDdsHeader->height == entry->height &&
+                        knownDdsHeader->mipCount == entry->mipLevels &&
+                        AreFormatsCompatible(knownDdsHeader->format, entry->format)) {
+                        entry->ddsHeader = *knownDdsHeader;
                         entry->ddsVerified = true;
                         entry->ddsVerifyRequested = true;
+                        m_totalLoadCaptured.fetch_add(1, std::memory_order_relaxed);
                         if (m_streamingEnabled.load(std::memory_order_relaxed)) {
                             initialTopMip = entry->alwaysResidentMip;
+                        }
+                    }
+                } else if (m_reader) {
+                    if (auto hdr = m_reader->ReadHeader(entry->ddsPath)) {
+                        if (hdr->width == entry->width &&
+                            hdr->height == entry->height &&
+                            hdr->mipCount == entry->mipLevels &&
+                            AreFormatsCompatible(hdr->format, entry->format)) {
+                            entry->ddsHeader = std::move(*hdr);
+                            entry->ddsVerified = true;
+                            entry->ddsVerifyRequested = true;
+                            m_totalLoadCaptured.fetch_add(1, std::memory_order_relaxed);
+                            if (m_streamingEnabled.load(std::memory_order_relaxed)) {
+                                initialTopMip = entry->alwaysResidentMip;
+                            }
                         }
                     }
                 }
@@ -533,11 +552,12 @@ namespace stt
         return true;
     }
 
-    bool TiledTextureManager::MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation)
+    bool TiledTextureManager::MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation, bool noOverwrite)
     {
         if (entry.packedMipDesc.NumTilesForPackedMips == 0 || allocation.spans.empty()) {
             return true;
         }
+        const UINT mapFlags = noOverwrite ? D3D11_TILE_MAPPING_NO_OVERWRITE : 0u;
         std::uint32_t mappedOffset = 0;
         for (const auto& span : allocation.spans) {
             ID3D11Buffer* poolBuf = m_tilePool.GetChunkBuffer(span.chunkIndex);
@@ -568,7 +588,7 @@ namespace stt
                 &rangeFlag,
                 &poolStart,
                 &rangeCount,
-                D3D11_TILE_MAPPING_NO_OVERWRITE);
+                mapFlags);
             mappedOffset += span.tileCount;
         }
         entry.packedTailAllocation = std::move(allocation);
@@ -579,13 +599,15 @@ namespace stt
     bool TiledTextureManager::MapStandardMip(
         TiledTextureEntry& entry,
         std::uint32_t mipIndex,
-        TileAllocation& allocation)
+        TileAllocation& allocation,
+        bool noOverwrite)
     {
         if (mipIndex >= entry.standardMips.size()) {
             return false;
         }
         auto& ms = entry.standardMips[mipIndex];
         const std::uint32_t widthInTiles = std::max<std::uint32_t>(1u, ms.tiling.WidthInTiles);
+        const UINT mapFlags = noOverwrite ? D3D11_TILE_MAPPING_NO_OVERWRITE : 0u;
         std::uint32_t tileOffset = 0;
 
         for (const auto& span : allocation.spans) {
@@ -617,7 +639,7 @@ namespace stt
                 &rangeFlag,
                 &poolStart,
                 &rangeCount,
-                D3D11_TILE_MAPPING_NO_OVERWRITE);
+                mapFlags);
             tileOffset += span.tileCount;
         }
 
@@ -964,6 +986,11 @@ namespace stt
 
             e.readInFlight = false;
             if (!item.success || item.payloads.empty()) {
+                if (!item.success && m_readFailureLogCount < 10) {
+                    ++m_readFailureLogCount;
+                    spdlog::warn("[TiledTextures] Promotion ReadMips failed for '{}' ({}x{}): {}",
+                        e.ddsPath, e.width, e.height, item.error);
+                }
                 continue;
             }
 
@@ -1144,10 +1171,217 @@ namespace stt
                 EvictEntryToMip(e, e.targetMip);
             }
         }
+    }
 
-        // Periodically trim completely empty backing chunks to return VRAM to OS.
-        if ((m_frameIndex % 180u) == 0) {
-            m_tilePool.TrimIdleChunks(1);
+    bool TiledTextureManager::EnsureCompactScratchBuffer(std::uint32_t neededTiles)
+    {
+        if (neededTiles == 0) {
+            return true;
+        }
+        if (m_compactScratchBuffer && m_compactScratchTiles >= neededTiles) {
+            return true;
+        }
+        const std::uint32_t allocTiles = std::max<std::uint32_t>(neededTiles, 64u);
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = allocTiles * kD3D11TileSizeBytes;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+
+        Microsoft::WRL::ComPtr<ID3D11Buffer> buf;
+        if (FAILED(m_device2->CreateBuffer(&desc, nullptr, &buf)) || !buf) {
+            return false;
+        }
+        m_compactScratchBuffer = std::move(buf);
+        m_compactScratchTiles = allocTiles;
+        return true;
+    }
+
+    bool TiledTextureManager::RelocateStandardMip(
+        TiledTextureEntry& entry,
+        std::uint32_t mipIndex,
+        std::uint32_t targetEndTile)
+    {
+        if (mipIndex >= entry.standardMips.size()) {
+            return false;
+        }
+        auto& ms = entry.standardMips[mipIndex];
+        if (!ms.mapped || ms.allocation.Empty() || ms.allocation.MaxEndTile() <= targetEndTile) {
+            return false;
+        }
+        const std::uint32_t mipTiles =
+            ms.tiling.WidthInTiles * ms.tiling.HeightInTiles * std::max<UINT>(1u, ms.tiling.DepthInTiles);
+        if (mipTiles == 0 || !EnsureCompactScratchBuffer(mipTiles)) {
+            return false;
+        }
+
+        auto newAlloc = m_tilePool.AllocateBelow(mipTiles, targetEndTile);
+        if (!newAlloc) {
+            return false;
+        }
+
+        D3D11_TILED_RESOURCE_COORDINATE coord{};
+        coord.X = 0;
+        coord.Y = 0;
+        coord.Z = 0;
+        coord.Subresource = mipIndex;
+
+        D3D11_TILE_REGION_SIZE region{};
+        region.NumTiles = mipTiles;
+        region.bUseBox = TRUE;
+        region.Width = ms.tiling.WidthInTiles;
+        region.Height = static_cast<UINT16>(ms.tiling.HeightInTiles);
+        region.Depth = static_cast<UINT16>(std::max<UINT>(1u, ms.tiling.DepthInTiles));
+
+        // 1. Copy current texels out of the tail tiles into the scratch buffer.
+        m_context2->CopyTiles(
+            entry.texture,
+            &coord,
+            &region,
+            m_compactScratchBuffer.Get(),
+            0,
+            D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+
+        // 2. Atomically remap this subresource to the low-offset tiles (Flags=0 preserves ordering).
+        TileAllocation oldAlloc = std::move(ms.allocation);
+        if (!MapStandardMip(entry, mipIndex, *newAlloc, /*noOverwrite=*/false)) {
+            ms.allocation = std::move(oldAlloc);
+            m_tilePool.FreeImmediate(*newAlloc);
+            return false;
+        }
+
+        // 3. Copy texels from the scratch buffer into the newly mapped low-offset tiles.
+        m_context2->CopyTiles(
+            entry.texture,
+            &coord,
+            &region,
+            m_compactScratchBuffer.Get(),
+            0,
+            D3D11_TILE_COPY_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+
+        m_tilePool.ScheduleFree(std::move(oldAlloc), m_frameIndex + kTileReclaimFenceFrames);
+        m_totalCompactedTiles.fetch_add(mipTiles, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool TiledTextureManager::RelocatePackedTail(
+        TiledTextureEntry& entry,
+        std::uint32_t targetEndTile)
+    {
+        if (!entry.packedTailMapped ||
+            entry.packedMipDesc.NumTilesForPackedMips == 0 ||
+            entry.packedTailAllocation.Empty() ||
+            entry.packedTailAllocation.MaxEndTile() <= targetEndTile) {
+            return false;
+        }
+
+        const UINT firstPacked = entry.packedMipDesc.NumStandardMips;
+        if (firstPacked >= entry.mipLevels) {
+            return false;
+        }
+        const UINT packedMipCount = entry.mipLevels - firstPacked;
+        const UINT packedW = std::max<UINT>(1u, entry.width >> firstPacked);
+        const UINT packedH = std::max<UINT>(1u, entry.height >> firstPacked);
+        const auto layout = GetFormatLayout(entry.format);
+        if (layout.blockCompressed && (packedW < 4u || packedH < 4u)) {
+            return false;
+        }
+
+        const std::uint32_t tailTiles = entry.packedMipDesc.NumTilesForPackedMips;
+        auto newAlloc = m_tilePool.AllocateBelow(tailTiles, targetEndTile);
+        if (!newAlloc) {
+            return false;
+        }
+
+        // D3D11 CopyTiles does not support packed mips; preserve packed mip contents via a tiny
+        // temporary non-tiled Texture2D and CopySubresourceRegion (works on all D3D11.2 tiers).
+        D3D11_TEXTURE2D_DESC tmpDesc{};
+        tmpDesc.Width = packedW;
+        tmpDesc.Height = packedH;
+        tmpDesc.MipLevels = packedMipCount;
+        tmpDesc.ArraySize = 1;
+        tmpDesc.Format = entry.format;
+        tmpDesc.SampleDesc.Count = 1;
+        tmpDesc.Usage = D3D11_USAGE_DEFAULT;
+        tmpDesc.BindFlags = 0;
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tmpTex;
+        if (FAILED(m_device2->CreateTexture2D(&tmpDesc, nullptr, &tmpTex)) || !tmpTex) {
+            m_tilePool.FreeImmediate(*newAlloc);
+            return false;
+        }
+
+        for (UINT i = 0; i < packedMipCount; ++i) {
+            m_context2->CopySubresourceRegion(tmpTex.Get(), i, 0, 0, 0, entry.texture, firstPacked + i, nullptr);
+        }
+
+        TileAllocation oldAlloc = std::move(entry.packedTailAllocation);
+        if (!MapPackedTail(entry, *newAlloc, /*noOverwrite=*/false)) {
+            entry.packedTailAllocation = std::move(oldAlloc);
+            m_tilePool.FreeImmediate(*newAlloc);
+            return false;
+        }
+
+        for (UINT i = 0; i < packedMipCount; ++i) {
+            m_context2->CopySubresourceRegion(entry.texture, firstPacked + i, 0, 0, 0, tmpTex.Get(), i, nullptr);
+        }
+
+        m_tilePool.ScheduleFree(std::move(oldAlloc), m_frameIndex + kTileReclaimFenceFrames);
+        m_totalCompactedTiles.fetch_add(tailTiles, std::memory_order_relaxed);
+        return true;
+    }
+
+    void TiledTextureManager::CompactTilePool()
+    {
+        if (!m_allowExistingTextureOps.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Always trim any completely free trailing chunks first (O(1) check when nothing to trim).
+        m_tilePool.TrimIdleChunks(1);
+
+        std::uint32_t targetEndTile = 0;
+        if (!m_tilePool.ShouldCompact(targetEndTile)) {
+            if (m_compactScratchBuffer && m_frameIndex > m_lastCompactionFrame + 120u) {
+                m_compactScratchBuffer.Reset();
+                m_compactScratchTiles = 0;
+            }
+            return;
+        }
+
+        // Budget compaction to <= 256 tiles (16 MiB) per frame so ResizeTilePool shrinks smoothly with no hitches.
+        constexpr std::uint32_t kMaxCompactTilesPerFrame = 256u;
+        std::uint32_t relocatedThisFrame = 0;
+
+        std::scoped_lock lk(m_entriesMutex);
+        for (auto& [id, entryPtr] : m_entries) {
+            if (relocatedThisFrame >= kMaxCompactTilesPerFrame) {
+                break;
+            }
+            auto& e = *entryPtr;
+            if (e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu || !e.texture) {
+                continue;
+            }
+
+            if (e.packedTailMapped && e.packedTailAllocation.MaxEndTile() > targetEndTile) {
+                const std::uint32_t tiles = e.packedMipDesc.NumTilesForPackedMips;
+                if (RelocatePackedTail(e, targetEndTile)) {
+                    relocatedThisFrame += tiles;
+                    m_lastCompactionFrame = m_frameIndex;
+                }
+            }
+
+            for (std::uint32_t m = 0; m < e.standardMips.size() && relocatedThisFrame < kMaxCompactTilesPerFrame; ++m) {
+                const auto& ms = e.standardMips[m];
+                if (ms.mapped && ms.allocation.MaxEndTile() > targetEndTile) {
+                    const std::uint32_t tiles = ms.allocation.totalTiles;
+                    if (RelocateStandardMip(e, m, targetEndTile)) {
+                        relocatedThisFrame += tiles;
+                        m_lastCompactionFrame = m_frameIndex;
+                    }
+                }
+            }
         }
     }
 
@@ -1292,12 +1526,49 @@ namespace stt
             ApplyCompletedReads();
             AdvanceMinLodFades(clampedDt);
             EvaluateEvictions();
+            CompactTilePool();
             DispatchReadRequests();
         }
 
         const auto poolStats = m_tilePool.GetStats();
         m_cachedPoolUsedTiles.store(poolStats.liveTiles + poolStats.pendingFreeTiles, std::memory_order_relaxed);
         m_cachedPoolBudgetTiles.store(poolStats.budgetTiles, std::memory_order_relaxed);
+    }
+
+    void TiledTextureManager::ApplyRuntimeConfig(const Config& newConfig)
+    {
+        std::scoped_lock gpuLk(m_gpuMutex);
+        std::scoped_lock lk(m_entriesMutex);
+        m_config.statsIntervalSeconds = newConfig.statsIntervalSeconds;
+        m_config.minResidentDimension = newConfig.minResidentDimension;
+        m_config.maxResidentDimension = newConfig.maxResidentDimension;
+        m_config.safetyMultiplier = newConfig.safetyMultiplier;
+        m_config.lodBias = newConfig.lodBias;
+        m_config.fadeDurationMs = newConfig.fadeDurationMs;
+        m_config.evictDelaySeconds = newConfig.evictDelaySeconds;
+        m_config.uploadBudgetMBPerFrame = newConfig.uploadBudgetMBPerFrame;
+        m_config.sceneScanBudgetMs = newConfig.sceneScanBudgetMs;
+        m_config.exclusionSubstrings = newConfig.exclusionSubstrings;
+        m_config.requireCtrlShift = newConfig.requireCtrlShift;
+        m_config.toggleHotkey = newConfig.toggleHotkey;
+        m_config.fadeTestHotkey = newConfig.fadeTestHotkey;
+        m_config.reloadConfigHotkey = newConfig.reloadConfigHotkey;
+        m_config.statusHotkey = newConfig.statusHotkey;
+
+        for (auto& [id, ptr] : m_entries) {
+            auto& e = *ptr;
+            e.alwaysResidentMip = ComputeAlwaysResidentMip(e.width, e.height, e.packedMipDesc.NumStandardMips);
+            e.minAllowedMip = ComputeMinAllowedMip(e.width, e.height, e.alwaysResidentMip);
+            if (!e.ddsPath.empty()) {
+                e.excluded = m_config.IsExcludedPath(e.ddsPath);
+            }
+            if (e.targetMip < e.minAllowedMip) {
+                e.targetMip = e.minAllowedMip;
+            }
+            if (e.targetMip > e.alwaysResidentMip) {
+                e.targetMip = e.alwaysResidentMip;
+            }
+        }
     }
 
     void TiledTextureManager::SetStreamingEnabled(bool enabled)
@@ -1370,6 +1641,8 @@ namespace stt
         t.totalEvictions = m_totalEvictions.load(std::memory_order_relaxed);
         t.totalCreatedTiled = m_totalCreatedTiled.load(std::memory_order_relaxed);
         t.totalSkipped = m_totalSkipped.load(std::memory_order_relaxed);
+        t.totalLoadCaptured = m_totalLoadCaptured.load(std::memory_order_relaxed);
+        t.totalCompactedTiles = m_totalCompactedTiles.load(std::memory_order_relaxed);
         t.pool = m_tilePool.GetStats();
 
         {

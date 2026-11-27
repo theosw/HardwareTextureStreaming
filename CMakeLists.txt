@@ -31,6 +31,8 @@ add_library(SkyrimTiledTexturesCore STATIC
     src/core/DDSReader.h
     src/core/DDSReader.cpp
     src/core/GpuMemory.h
+    src/core/LoadPathCache.h
+    src/core/LoadPathCache.cpp
     src/core/TexelDensity.h
     src/core/TexelDensity.cpp
     src/core/TilePool.h
@@ -93,6 +95,8 @@ if(STT_BUILD_PLUGIN)
     )
 
     add_library(SkyrimTiledTextures SHARED
+        src/skse/BSResourceHooks.h
+        src/skse/BSResourceHooks.cpp
         src/skse/D3D11Hooks.h
         src/skse/D3D11Hooks.cpp
         src/skse/SceneScanner.h
@@ -155,6 +159,7 @@ if(STT_BUILD_TESTS)
 
     add_executable(SkyrimTiledTexturesTests
         tests/DDSParserTests.cpp
+        tests/LoadPathCacheTests.cpp
         tests/TexelDensityTests.cpp
         tests/TilePoolTests.cpp
         tests/ConfigTests.cpp

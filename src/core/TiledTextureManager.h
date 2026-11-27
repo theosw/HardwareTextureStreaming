@@ -51,6 +51,8 @@ namespace stt
         std::uint64_t totalEvictions = 0;
         std::uint64_t totalCreatedTiled = 0;
         std::uint64_t totalSkipped = 0;
+        std::uint64_t totalLoadCaptured = 0;
+        std::uint64_t totalCompactedTiles = 0;
 
         TilePoolStats pool{};
     };
@@ -90,7 +92,12 @@ namespace stt
             const D3D11_TEXTURE2D_DESC* desc,
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D,
-            std::string_view knownDdsPath = {});
+            std::string_view knownDdsPath = {},
+            const DDSHeaderInfo* knownDdsHeader = nullptr);
+
+        // Hot-reloads runtime-tunable streaming config fields (LodBias, MaxResidentDimension,
+        // MinResidentDimension, FadeDurationMs, EvictDelaySeconds, Exclusions, etc.) live.
+        void ApplyRuntimeConfig(const Config& newConfig);
 
         // Associates a Skyrim DDS asset path with an already-tracked tiled texture.
         // Safe to call repeatedly from the scene scanner; binds once per texture.
@@ -261,11 +268,15 @@ namespace stt
             std::uint32_t alwaysResidentMip) const noexcept;
 
         bool InitializeEntryOnGpu(TiledTextureEntry& entry, const PendingInit& init);
-        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation);
-        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation);
+        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation, bool noOverwrite = true);
+        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation, bool noOverwrite = true);
         void UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
         bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
         bool EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId);
+        bool EnsureCompactScratchBuffer(std::uint32_t neededTiles);
+        bool RelocateStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, std::uint32_t targetEndTile);
+        bool RelocatePackedTail(TiledTextureEntry& entry, std::uint32_t targetEndTile);
+        void CompactTilePool();
 
         void ProcessDestroyedEntries();
         void DrainPendingInits();
@@ -318,9 +329,15 @@ namespace stt
 
         std::uint64_t m_frameIndex = 0;
         double m_elapsedSeconds = 0.0;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> m_compactScratchBuffer;
+        std::uint32_t m_compactScratchTiles = 0;
+        std::uint64_t m_lastCompactionFrame = 0;
         std::atomic<std::uint64_t> m_totalPromotions{ 0 };
         std::atomic<std::uint64_t> m_totalEvictions{ 0 };
         std::atomic<std::uint64_t> m_totalCreatedTiled{ 0 };
         std::atomic<std::uint64_t> m_totalSkipped{ 0 };
+        std::atomic<std::uint64_t> m_totalLoadCaptured{ 0 };
+        std::atomic<std::uint64_t> m_totalCompactedTiles{ 0 };
+        std::uint32_t m_readFailureLogCount = 0;
     };
 }

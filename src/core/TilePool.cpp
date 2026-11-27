@@ -103,26 +103,20 @@ namespace stt
             return std::nullopt;
         }
 
-        const auto bestFit = [this, tileCount]() -> std::optional<std::size_t> {
-            std::optional<std::size_t> best;
-            std::uint32_t bestExcess = UINT32_MAX;
+        // Pass 1: lowest-offset first-fit contiguous span so allocations naturally pack toward offset 0
+        // instead of pinning the tail of the pool. Pass 2: grow the pool and retry contiguous.
+        const auto firstFit = [this, tileCount]() -> std::optional<std::size_t> {
             for (std::size_t ri = 0; ri < m_freeRanges.size(); ++ri) {
-                const auto& r = m_freeRanges[ri];
-                if (r.count >= tileCount && (r.count - tileCount) < bestExcess) {
-                    bestExcess = r.count - tileCount;
-                    best = ri;
-                    if (bestExcess == 0) {
-                        break;
-                    }
+                if (m_freeRanges[ri].count >= tileCount) {
+                    return ri;
                 }
             }
-            return best;
+            return std::nullopt;
         };
 
-        // Pass 1: best-fit contiguous span; Pass 2: grow the pool and retry contiguous.
-        auto ri = bestFit();
+        auto ri = firstFit();
         if (!ri && Grow(tileCount)) {
-            ri = bestFit();
+            ri = firstFit();
         }
 
         TileAllocation alloc{};
@@ -169,6 +163,101 @@ namespace stt
         m_liveTiles += tileCount;
         m_peakLiveTiles = std::max(m_peakLiveTiles, m_liveTiles);
         return alloc;
+    }
+
+    std::optional<TileAllocation> TilePool::AllocateBelow(std::uint32_t tileCount, std::uint32_t maxEndTile)
+    {
+        if (tileCount == 0) {
+            return TileAllocation{};
+        }
+        const std::uint32_t limit = std::min(maxEndTile, m_poolTiles);
+        if (limit < tileCount) {
+            return std::nullopt;
+        }
+
+        // Pass 1: lowest-offset contiguous span strictly within [0, limit).
+        for (std::size_t ri = 0; ri < m_freeRanges.size(); ++ri) {
+            auto& r = m_freeRanges[ri];
+            if (r.start >= limit) {
+                break;
+            }
+            const std::uint32_t usable = std::min(r.count, limit - r.start);
+            if (usable >= tileCount) {
+                TileAllocation alloc{};
+                alloc.spans.push_back(TileSpan{ 0u, r.start, tileCount });
+                if (r.count == tileCount) {
+                    m_freeRanges.erase(m_freeRanges.begin() + static_cast<std::ptrdiff_t>(ri));
+                } else {
+                    r.start += tileCount;
+                    r.count -= tileCount;
+                }
+                alloc.totalTiles = tileCount;
+                m_liveTiles += tileCount;
+                m_peakLiveTiles = std::max(m_peakLiveTiles, m_liveTiles);
+                return alloc;
+            }
+        }
+
+        // Pass 2: gather fragmented spans strictly within [0, limit).
+        std::uint32_t availableBelow = 0;
+        for (const auto& r : m_freeRanges) {
+            if (r.start >= limit) {
+                break;
+            }
+            availableBelow += std::min(r.count, limit - r.start);
+            if (availableBelow >= tileCount) {
+                break;
+            }
+        }
+        if (availableBelow < tileCount) {
+            return std::nullopt;
+        }
+
+        TileAllocation alloc{};
+        std::uint32_t remaining = tileCount;
+        std::size_t ri = 0;
+        while (remaining > 0 && ri < m_freeRanges.size()) {
+            auto& r = m_freeRanges[ri];
+            if (r.start >= limit) {
+                break;
+            }
+            const std::uint32_t usable = std::min(r.count, limit - r.start);
+            const std::uint32_t take = std::min(remaining, usable);
+            alloc.spans.push_back(TileSpan{ 0u, r.start, take });
+            if (take == r.count) {
+                m_freeRanges.erase(m_freeRanges.begin() + static_cast<std::ptrdiff_t>(ri));
+            } else {
+                r.start += take;
+                r.count -= take;
+                ++ri;
+            }
+            remaining -= take;
+        }
+
+        alloc.totalTiles = tileCount;
+        m_liveTiles += tileCount;
+        m_peakLiveTiles = std::max(m_peakLiveTiles, m_liveTiles);
+        return alloc;
+    }
+
+    bool TilePool::ShouldCompact(std::uint32_t& outTargetEndTile, std::uint32_t minSlackChunks) const noexcept
+    {
+        if (m_chunkTiles == 0 || m_poolTiles <= m_chunkTiles) {
+            return false;
+        }
+        const std::uint32_t usedTiles = m_liveTiles + m_pendingFreeTiles;
+        const std::uint32_t headroom = std::max(m_chunkTiles, usedTiles / 4u);
+        const std::uint32_t rawDesired = usedTiles + headroom;
+        const std::uint32_t desired = std::max(
+            m_chunkTiles,
+            ((rawDesired + m_chunkTiles - 1u) / m_chunkTiles) * m_chunkTiles);
+
+        const std::uint32_t slackThreshold = std::max(1u, minSlackChunks) * m_chunkTiles;
+        if (m_poolTiles >= desired + slackThreshold) {
+            outTargetEndTile = desired;
+            return true;
+        }
+        return false;
     }
 
     void TilePool::ReleaseSpans(const TileAllocation& allocation)

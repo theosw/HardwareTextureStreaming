@@ -103,8 +103,11 @@ namespace stt
             }
 
             cfg.compatibilityProbeOnly = ini.GetBoolValue("Debug", "CompatibilityProbeOnly", cfg.compatibilityProbeOnly);
+            cfg.requireCtrlShift = ini.GetBoolValue("Debug", "RequireCtrlShift", cfg.requireCtrlShift);
             cfg.toggleHotkey = ParseUIntOrHex(ini.GetValue("Debug", "ToggleHotkey", nullptr), cfg.toggleHotkey);
             cfg.fadeTestHotkey = ParseUIntOrHex(ini.GetValue("Debug", "FadeTestHotkey", nullptr), cfg.fadeTestHotkey);
+            cfg.reloadConfigHotkey = ParseUIntOrHex(ini.GetValue("Debug", "ReloadConfigHotkey", nullptr), cfg.reloadConfigHotkey);
+            cfg.statusHotkey = ParseUIntOrHex(ini.GetValue("Debug", "StatusHotkey", nullptr), cfg.statusHotkey);
         }
     }
 
@@ -124,10 +127,15 @@ namespace stt
                 prevSlash = false;
             }
         }
-        // Strip leading "data\" if present so paths consistently start with "textures\..."
-        constexpr std::string_view kDataPrefix = "data\\";
-        if (out.size() >= kDataPrefix.size() && out.compare(0, kDataPrefix.size(), kDataPrefix) == 0) {
-            out.erase(0, kDataPrefix.size());
+        // Strip absolute or relative "...\data\" prefix if present so paths consistently start with "textures\..."
+        constexpr std::string_view kSlashDataSlash = "\\data\\";
+        if (const auto pos = out.rfind(kSlashDataSlash); pos != std::string::npos) {
+            out.erase(0, pos + kSlashDataSlash.size());
+        } else {
+            constexpr std::string_view kDataPrefix = "data\\";
+            if (out.size() >= kDataPrefix.size() && out.compare(0, kDataPrefix.size(), kDataPrefix) == 0) {
+                out.erase(0, kDataPrefix.size());
+            }
         }
         return out;
     }

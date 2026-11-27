@@ -44,7 +44,7 @@ void main(uint3 id : SV_DispatchThreadID)
 )";
 
     std::array<std::uint32_t, 4> SampleTextureOnGpu(
-        ID3D11Device* device,
+        ID3D11Device* /*device*/,
         ID3D11DeviceContext* ctx,
         ID3D11ComputeShader* cs,
         ID3D11SamplerState* sampler,
@@ -653,6 +653,253 @@ TEST_CASE("Deferred GPU init pre-reserves tile budget and suppresses worker I/O 
         REQUIRE(s.pool.liveTiles == 0);
         REQUIRE(s.pool.pendingFreeTiles == 0);
         REQUIRE(reader->headerCalls.load() == 0);
+        manager.Shutdown();
+    }
+}
+
+TEST_CASE("D3D11.2 TiledTextureManager real-GPU tile pool compaction preserves pixels and shrinks VRAM", "[d3d11][gpu]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const D3D_FEATURE_LEVEL requested[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+
+    HRESULT hr = D3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        0,
+        requested,
+        2,
+        D3D11_SDK_VERSION,
+        &device,
+        &fl,
+        &context);
+    if (FAILED(hr) || !device || !context) {
+        SKIP("No hardware D3D11 device available");
+    }
+
+    ComPtr<ID3D11Device2> dev2;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 opts1{};
+    if (FAILED(device.As(&dev2)) ||
+        FAILED(dev2->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &opts1, sizeof(opts1))) ||
+        opts1.TiledResourcesTier == D3D11_TILED_RESOURCES_NOT_SUPPORTED) {
+        SKIP("Hardware adapter does not support D3D11.2 Tiled Resources");
+    }
+
+    // Shader that samples both Mip 0 (standard mip) and Mip 7 (packed mip tail) of a 1024x1024 texture.
+    constexpr const char* kDualMipSampleHLSL = R"(
+Texture2D<float4> gTex : register(t0);
+SamplerState gSamp : register(s0);
+RWStructuredBuffer<uint4> gOut : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float4 c0 = gTex.SampleLevel(gSamp, float2(0.5, 0.5), 0.0);
+    float4 c7 = gTex.SampleLevel(gSamp, float2(0.5, 0.5), 7.0);
+    gOut[0] = uint4(round(c0 * 255.0));
+    gOut[1] = uint4(round(c7 * 255.0));
+}
+)";
+
+    ComPtr<ID3DBlob> csBlob, errBlob;
+    REQUIRE(SUCCEEDED(D3DCompile(
+        kDualMipSampleHLSL, std::strlen(kDualMipSampleHLSL), nullptr, nullptr, nullptr,
+        "main", "cs_5_0", 0, 0, &csBlob, &errBlob)));
+    ComPtr<ID3D11ComputeShader> cs;
+    REQUIRE(SUCCEEDED(device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &cs)));
+
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sampler;
+    REQUIRE(SUCCEEDED(device->CreateSamplerState(&sampDesc, &sampler)));
+
+    D3D11_BUFFER_DESC outDesc{};
+    outDesc.ByteWidth = sizeof(std::uint32_t) * 8;
+    outDesc.Usage = D3D11_USAGE_DEFAULT;
+    outDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    outDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    outDesc.StructureByteStride = sizeof(std::uint32_t) * 4;
+    ComPtr<ID3D11Buffer> gpuBuf;
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&outDesc, nullptr, &gpuBuf)));
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavDesc.Buffer.NumElements = 2;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    REQUIRE(SUCCEEDED(device->CreateUnorderedAccessView(gpuBuf.Get(), &uavDesc, &uav)));
+
+    D3D11_BUFFER_DESC stageDesc = outDesc;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.BindFlags = 0;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Buffer> stagingBuf;
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&stageDesc, nullptr, &stagingBuf)));
+
+    // Build a 1024x1024 RGBA8 mip chain with distinct colors on Mip 0 vs Mip 7 (packed tail).
+    constexpr std::uint32_t kDim = 1024;
+    constexpr std::uint32_t kMips = 11;
+    std::vector<std::vector<std::uint8_t>> mipBuffers(kMips);
+    std::vector<D3D11_SUBRESOURCE_DATA> subresources(kMips);
+    for (std::uint32_t m = 0; m < kMips; ++m) {
+        const auto ml = stt::ComputeMipLayout(DXGI_FORMAT_R8G8B8A8_UNORM, kDim, kDim, m, 0);
+        mipBuffers[m].resize(static_cast<std::size_t>(ml.byteSize));
+        if (m == 0) {
+            FillSolidRGBA(mipBuffers[m], 20, 230, 40, 255); // Bright green on standard Mip 0
+        } else if (m >= 7) {
+            FillSolidRGBA(mipBuffers[m], 30, 210, 240, 255); // Bright cyan on packed tail
+        } else {
+            FillSolidRGBA(mipBuffers[m], 200, 100, 50, 255);
+        }
+        subresources[m].pSysMem = mipBuffers[m].data();
+        subresources[m].SysMemPitch = ml.rowPitch;
+        subresources[m].SysMemSlicePitch = ml.slicePitch;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = kDim;
+    texDesc.Height = kDim;
+    texDesc.MipLevels = kMips;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    // Part A: Compaction relocates tail texture (both standard mips and packed tail) and shrinks pool!
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 128;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.compatibilityProbeOnly = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, nullptr));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+
+        // Allocate 12 textures (~64 MiB -> 5 chunks = 80 MiB pool).
+        std::vector<ComPtr<ID3D11Texture2D>> textures;
+        textures.reserve(12);
+        for (int i = 0; i < 12; ++i) {
+            ComPtr<ID3D11Texture2D> t;
+            REQUIRE(manager.TryCreateTiledTexture(&DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &t));
+            textures.push_back(std::move(t));
+        }
+
+        const auto beforeStats = manager.GetTelemetry();
+        REQUIRE(beforeStats.pool.chunkCount >= 4);
+        const std::uint32_t peakPoolTiles = beforeStats.pool.allocatedPoolTiles;
+
+        // Keep ONLY the very last texture (pinned at the tail of the pool) and destroy the first 11!
+        ComPtr<ID3D11Texture2D> survivor = std::move(textures.back());
+        textures.clear();
+
+        // Advance ticks so destroyed tiles reclaim, compactor relocates survivor, and TrimIdleChunks shrinks the pool!
+        for (int i = 0; i < 16; ++i) {
+            manager.TickRenderThread(0.016);
+        }
+
+        const auto afterStats = manager.GetTelemetry();
+        REQUIRE(afterStats.trackedTextures == 1);
+        REQUIRE(afterStats.totalCompactedTiles > 0);
+        REQUIRE(afterStats.pool.allocatedPoolTiles < peakPoolTiles);
+
+        // Verify bit-exact GPU sampling on BOTH relocated standard Mip 0 AND relocated packed tail Mip 7!
+        ComPtr<ID3D11ShaderResourceView> srv;
+        REQUIRE(SUCCEEDED(device->CreateShaderResourceView(survivor.Get(), nullptr, &srv)));
+        context->CSSetShader(cs.Get(), nullptr, 0);
+        ID3D11SamplerState* sArr[] = { sampler.Get() };
+        ID3D11ShaderResourceView* srvArr[] = { srv.Get() };
+        ID3D11UnorderedAccessView* uavArr[] = { uav.Get() };
+        context->CSSetSamplers(0, 1, sArr);
+        context->CSSetShaderResources(0, 1, srvArr);
+        context->CSSetUnorderedAccessViews(0, 1, uavArr, nullptr);
+        context->Dispatch(1, 1, 1);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ID3D11UnorderedAccessView* nullUav = nullptr;
+        context->CSSetShaderResources(0, 1, &nullSrv);
+        context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+
+        context->CopyResource(stagingBuf.Get(), gpuBuf.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(context->Map(stagingBuf.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        std::array<std::uint32_t, 8> sampled{};
+        std::memcpy(sampled.data(), mapped.pData, sizeof(sampled));
+        context->Unmap(stagingBuf.Get(), 0);
+
+        // Mip 0 (relocated via CopyTiles)
+        REQUIRE(sampled[0] == 20);
+        REQUIRE(sampled[1] == 230);
+        REQUIRE(sampled[2] == 40);
+        REQUIRE(sampled[3] == 255);
+        // Mip 7 (packed tail relocated via CopySubresourceRegion)
+        REQUIRE(sampled[4] == 30);
+        REQUIRE(sampled[5] == 210);
+        REQUIRE(sampled[6] == 240);
+        REQUIRE(sampled[7] == 255);
+
+        srv.Reset();
+        survivor.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 5; ++i) {
+            manager.TickRenderThread(0.016);
+        }
+        manager.Shutdown();
+    }
+
+    // Part B: Zero-I/O load-captured DDS header fast path starts at alwaysResidentMip immediately.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 32;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.compatibilityProbeOnly = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, nullptr));
+        manager.SetDeferAllGpuInits(false);
+
+        const auto hdrBytes = stt::BuildDX10DDSHeader(kDim, kDim, kMips, DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto parsedHdr = stt::ParseDDSHeader(hdrBytes);
+        REQUIRE(parsedHdr.has_value());
+
+        ComPtr<ID3D11Texture2D> loadCapturedTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D,
+            device.Get(),
+            &texDesc,
+            subresources.data(),
+            &loadCapturedTex,
+            "textures\\architecture\\whiterun\\wrstone01.dds",
+            &*parsedHdr));
+
+        // 1024 -> Mip 0=1024, Mip 1=512, Mip 2=256 (alwaysResidentMip == 2): top mips skipped on load!
+        REQUIRE(manager.GetTextureMappedTopMip(loadCapturedTex.Get()) == 2u);
+        const auto st = manager.GetTelemetry();
+        REQUIRE(st.totalLoadCaptured == 1);
+        REQUIRE(st.verifiedDdsTextures == 1);
+        REQUIRE(st.residentMipBytes < st.fullMipChainBytes / 4);
+
+        loadCapturedTex.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 5; ++i) {
+            manager.TickRenderThread(0.016);
+        }
         manager.Shutdown();
     }
 }

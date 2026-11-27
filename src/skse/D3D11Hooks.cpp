@@ -1,6 +1,7 @@
 #include "skse/D3D11Hooks.h"
 
 #include "core/TiledTextureManager.h"
+#include "skse/BSResourceHooks.h"
 #include "skse/SceneScanner.h"
 #include "skse/SkyrimDDSReader.h"
 
@@ -12,6 +13,7 @@ namespace stt::skse
     namespace
     {
         Config g_config{};
+        std::filesystem::path g_iniPath{};
         TiledTextureManager g_manager;
         SceneScanner g_scanner;
 
@@ -59,6 +61,13 @@ namespace stt::skse
         std::chrono::steady_clock::time_point g_lastStatsLogTime{};
         bool g_prevToggleKeyDown = false;
         bool g_prevFadeTestKeyDown = false;
+        bool g_prevReloadKeyDown = false;
+        bool g_prevStatusKeyDown = false;
+
+        void ShowToast(const std::string& message)
+        {
+            RE::SendHUDMessage::ShowHUDMessage(message.c_str(), nullptr, true);
+        }
 
         bool PatchVTableSlot(void* instance, std::size_t index, void* replacement, void** outOriginal)
         {
@@ -86,11 +95,17 @@ namespace stt::skse
             ID3D11Texture2D** ppTexture2D)
         {
             if (g_manager.IsSupported() && g_manager.IsCandidateForTiled(desc, initialData)) {
+                // Pure in-memory lookup (zero disk I/O) BEFORE taking the render-frame lock.
+                const auto captured = LookupCapturedDds(desc, initialData);
+                const std::string_view knownPath = captured ? std::string_view(captured->normalizedPath) : std::string_view{};
+                const DDSHeaderInfo* knownHeader = captured ? &captured->header : nullptr;
+
                 // Keep CreateTexture2D(MISC_TILED) outside the active Renderer::Begin..End window
                 // (including ENB/TRP Present). Bounded wait guarantees zero deadlocks.
                 std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
                 if (frameLock.try_lock_for(std::chrono::milliseconds(25))) {
-                    if (g_manager.TryCreateTiledTexture(g_origCreateTexture2D, device, desc, initialData, ppTexture2D)) {
+                    if (g_manager.TryCreateTiledTexture(
+                            g_origCreateTexture2D, device, desc, initialData, ppTexture2D, knownPath, knownHeader)) {
                         return S_OK;
                     }
                 } else {
@@ -172,22 +187,85 @@ namespace stt::skse
 
         void PollDebugHotkeys()
         {
-            if (g_config.toggleHotkey != 0) {
-                const bool down = (::GetAsyncKeyState(static_cast<int>(g_config.toggleHotkey)) & 0x8000) != 0;
-                if (down && !g_prevToggleKeyDown) {
-                    const bool next = !g_manager.IsStreamingEnabled();
-                    g_manager.SetStreamingEnabled(next);
-                    logger::info("[Hotkey] Tiled streaming {}", next ? "ENABLED" : "PAUSED (forcing full resolution)");
+            const bool modifiersOk = !g_config.requireCtrlShift ||
+                (((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                 ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0));
+
+            auto checkRisingEdge = [modifiersOk](std::uint32_t vk, bool& prevDown) -> bool {
+                if (vk == 0) {
+                    prevDown = false;
+                    return false;
                 }
-                g_prevToggleKeyDown = down;
+                const bool down = modifiersOk && ((::GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0);
+                const bool triggered = down && !prevDown;
+                prevDown = down;
+                return triggered;
+            };
+
+            if (checkRisingEdge(g_config.statusHotkey, g_prevStatusKeyDown)) {
+                const auto t = g_manager.GetTelemetry();
+                const double fullMB = static_cast<double>(t.fullMipChainBytes) / (1024.0 * 1024.0);
+                const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
+                const double savedMB = std::max(0.0, fullMB - residentMB);
+                const auto toast = std::format(
+                    "TiledTextures: {} | Pool {:.0f}/{:.0f} MiB | Saved {:.0f} MiB | Tracked {}",
+                    t.streamingActive ? "ON" : "PAUSED",
+                    t.pool.LiveMB(),
+                    t.pool.PoolMB(),
+                    savedMB,
+                    t.trackedTextures);
+                logger::info("[Hotkey] {}", toast);
+                ShowToast(toast);
             }
-            if (g_config.fadeTestHotkey != 0) {
-                const bool down = (::GetAsyncKeyState(static_cast<int>(g_config.fadeTestHotkey)) & 0x8000) != 0;
-                if (down && !g_prevFadeTestKeyDown) {
-                    g_manager.TriggerFadeTestSweep();
-                    logger::info("[Hotkey] Triggered smooth SetResourceMinLOD fade test sweep");
+
+            if (checkRisingEdge(g_config.toggleHotkey, g_prevToggleKeyDown)) {
+                const bool next = !g_manager.IsStreamingEnabled();
+                g_manager.SetStreamingEnabled(next);
+                const auto toast = next
+                    ? std::string("TiledTextures: Streaming ON")
+                    : std::string("TiledTextures: Streaming PAUSED (Full-Res)");
+                logger::info("[Hotkey] {}", toast);
+                ShowToast(toast);
+            }
+
+            if (checkRisingEdge(g_config.fadeTestHotkey, g_prevFadeTestKeyDown)) {
+                g_manager.TriggerFadeTestSweep();
+                logger::info("[Hotkey] Triggered smooth SetResourceMinLOD fade test sweep");
+                ShowToast("TiledTextures: Smooth MinLOD fade sweep");
+            }
+
+            if (checkRisingEdge(g_config.reloadConfigHotkey, g_prevReloadKeyDown)) {
+                std::string warning;
+                const Config reloaded = LoadConfigFromFile(g_iniPath, &warning);
+                if (!warning.empty()) {
+                    logger::warn("[Hotkey] INI reload warning: {}", warning);
+                    ShowToast("TiledTextures: INI reload failed (check log)");
+                } else {
+                    g_manager.ApplyRuntimeConfig(reloaded);
+                    g_scanner.Configure(reloaded);
+                    g_config.statsIntervalSeconds = reloaded.statsIntervalSeconds;
+                    g_config.minResidentDimension = reloaded.minResidentDimension;
+                    g_config.maxResidentDimension = reloaded.maxResidentDimension;
+                    g_config.safetyMultiplier = reloaded.safetyMultiplier;
+                    g_config.lodBias = reloaded.lodBias;
+                    g_config.fadeDurationMs = reloaded.fadeDurationMs;
+                    g_config.evictDelaySeconds = reloaded.evictDelaySeconds;
+                    g_config.uploadBudgetMBPerFrame = reloaded.uploadBudgetMBPerFrame;
+                    g_config.sceneScanBudgetMs = reloaded.sceneScanBudgetMs;
+                    g_config.exclusionSubstrings = reloaded.exclusionSubstrings;
+                    g_config.requireCtrlShift = reloaded.requireCtrlShift;
+                    g_config.statusHotkey = reloaded.statusHotkey;
+                    g_config.toggleHotkey = reloaded.toggleHotkey;
+                    g_config.fadeTestHotkey = reloaded.fadeTestHotkey;
+                    g_config.reloadConfigHotkey = reloaded.reloadConfigHotkey;
+                    const auto toast = std::format(
+                        "TiledTextures: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={})",
+                        g_config.lodBias,
+                        g_config.minResidentDimension,
+                        g_config.maxResidentDimension);
+                    logger::info("[Hotkey] {}", toast);
+                    ShowToast(toast);
                 }
-                g_prevFadeTestKeyDown = down;
             }
         }
 
@@ -222,14 +300,15 @@ namespace stt::skse
             const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
             const double savedMB = std::max(0.0, fullMB - residentMB);
             logger::info(
-                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
-                "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}) | "
+                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
+                "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}, compact={}t) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
                 t.streamingActive,
                 g_manager.IsIoPaused(),
                 t.trackedTextures,
                 t.boundPathTextures,
                 t.verifiedDdsTextures,
+                t.totalLoadCaptured,
                 t.pendingInitCount,
                 t.totalSkipped,
                 g_createFrameLockTimeouts.load(std::memory_order_relaxed),
@@ -240,6 +319,7 @@ namespace stt::skse
                 t.pool.PeakLiveMB(),
                 t.pool.BudgetMB(),
                 t.pool.chunkCount,
+                t.totalCompactedTiles,
                 residentMB,
                 fullMB,
                 savedMB,
@@ -376,14 +456,17 @@ namespace stt::skse
         }
     }
 
-    void InstallEarlyHooks(const Config& config, std::uint32_t mainThreadId)
+    void InstallEarlyHooks(const Config& config, std::uint32_t mainThreadId, std::filesystem::path iniPath)
     {
         g_config = config;
         g_mainThreadId = mainThreadId;
+        g_iniPath = std::move(iniPath);
         if (!g_config.enabled) {
             logger::info("[D3D11Hooks] Disabled via INI");
             return;
         }
+
+        InstallBSResourceReadHooks();
 
         if (HMODULE d3d11 = ::GetModuleHandleW(L"d3d11.dll"); !d3d11) {
             d3d11 = ::LoadLibraryW(L"d3d11.dll");

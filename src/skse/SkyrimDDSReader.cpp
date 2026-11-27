@@ -1,5 +1,7 @@
 #include "skse/SkyrimDDSReader.h"
 
+#include "skse/BSResourceHooks.h"
+
 #include <array>
 #include <limits>
 
@@ -32,6 +34,7 @@ namespace stt::skse
             return std::nullopt;
         }
 
+        ScopedInternalDdsRead suppressCapture;
         const std::string pathStr(normalizedPath);
         RE::BSResourceNiBinaryStream stream(pathStr);
         if (!stream.good()) {
@@ -80,6 +83,7 @@ namespace stt::skse
             return false;
         }
 
+        ScopedInternalDdsRead suppressCapture;
         const std::string pathStr(normalizedPath);
         RE::BSResourceNiBinaryStream stream(pathStr);
         if (!stream.good()) {

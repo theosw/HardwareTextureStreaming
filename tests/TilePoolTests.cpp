@@ -81,3 +81,44 @@ TEST_CASE("TilePool handles fragmented non-contiguous allocations seamlessly", "
     REQUIRE(multi->totalTiles == 512);
     REQUIRE(multi->spans.size() == 2);
 }
+
+TEST_CASE("TilePool AllocateBelow and ShouldCompact enable tail eviction and shrinking", "[tilepool]")
+{
+    stt::TilePool pool;
+    // 128 MiB budget = 2048 tiles, 16 MiB chunks = 256 tiles (8 chunks)
+    pool.Initialize(nullptr, nullptr, 128, 16);
+
+    // Fill 6 chunks (1536 tiles) with 6 allocations of 256 tiles each
+    std::vector<stt::TileAllocation> allocs;
+    for (int i = 0; i < 6; ++i) {
+        auto a = pool.Allocate(256);
+        REQUIRE(a.has_value());
+        allocs.push_back(std::move(*a));
+    }
+    REQUIRE(pool.GetStats().chunkCount == 6);
+    REQUIRE(pool.GetStats().allocatedPoolTiles == 1536);
+
+    // Free the first 5 chunks, leaving ONLY allocs[5] pinned at the tail [1280..1536)
+    for (int i = 0; i < 5; ++i) {
+        pool.FreeImmediate(allocs[i]);
+    }
+    REQUIRE(pool.GetStats().liveTiles == 256);
+    REQUIRE(pool.TrimIdleChunks(1) == 0); // Tail is pinned!
+
+    std::uint32_t targetEnd = 0;
+    REQUIRE(pool.ShouldCompact(targetEnd, 2));
+    REQUIRE(targetEnd < 1280);
+    REQUIRE(allocs[5].MaxEndTile() > targetEnd);
+
+    // Relocate allocs[5] strictly below targetEnd
+    auto relocated = pool.AllocateBelow(256, targetEnd);
+    REQUIRE(relocated.has_value());
+    REQUIRE(relocated->MaxEndTile() <= targetEnd);
+    REQUIRE(relocated->spans.front().startTile == 0);
+
+    pool.FreeImmediate(allocs[5]);
+    const auto trimmed = pool.TrimIdleChunks(1);
+    REQUIRE(trimmed == 1280); // 5 chunks reclaimed!
+    REQUIRE(pool.GetStats().chunkCount == 1);
+    REQUIRE(pool.GetStats().allocatedPoolTiles == 256);
+}

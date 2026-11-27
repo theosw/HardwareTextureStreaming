@@ -25,6 +25,17 @@ namespace stt
         std::uint32_t totalTiles = 0;
 
         [[nodiscard]] bool Empty() const noexcept { return totalTiles == 0; }
+        [[nodiscard]] std::uint32_t MaxEndTile() const noexcept
+        {
+            std::uint32_t end = 0;
+            for (const auto& s : spans) {
+                const std::uint32_t e = s.startTile + s.tileCount;
+                if (e > end) {
+                    end = e;
+                }
+            }
+            return end;
+        }
     };
 
     struct TilePoolStats
@@ -64,12 +75,21 @@ namespace stt
         void Reset();
 
         [[nodiscard]] std::optional<TileAllocation> Allocate(std::uint32_t tileCount);
+        // Allocates strictly within [0, maxEndTile) from existing free ranges without growing the pool.
+        // Used by the tile pool compactor to relocate tail spans toward offset 0 before TrimIdleChunks.
+        [[nodiscard]] std::optional<TileAllocation> AllocateBelow(std::uint32_t tileCount, std::uint32_t maxEndTile);
         void FreeImmediate(const TileAllocation& allocation);
         void ScheduleFree(TileAllocation allocation, std::uint64_t freeAfterFrame);
         std::uint32_t Reclaim(std::uint64_t currentFrame);
 
+        // Returns true when pool size exceeds live usage + headroom by at least minSlackChunks,
+        // and outputs the target watermark below which tail allocations should be relocated.
+        [[nodiscard]] bool ShouldCompact(std::uint32_t& outTargetEndTile, std::uint32_t minSlackChunks = 2) const noexcept;
+
         // Shrinks the pool by whole trailing chunks that are completely free, keeping at least keepChunks.
         std::uint32_t TrimIdleChunks(std::uint32_t keepChunks = 1);
+
+        [[nodiscard]] std::uint32_t ChunkTiles() const noexcept { return m_chunkTiles; }
 
         // The single pool buffer to pass to every UpdateTileMappings call (including NULL-range unmaps).
         [[nodiscard]] ID3D11Buffer* GetPoolBuffer() const noexcept { return m_buffer.Get(); }

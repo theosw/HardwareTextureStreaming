@@ -4,6 +4,7 @@
 namespace
 {
     stt::Config g_startupConfig{};
+    std::filesystem::path g_iniPath{};
     std::uint32_t g_mainThreadId = 0;
 
     spdlog::level::level_enum ParseLogLevel(std::string_view lvl) noexcept
@@ -57,7 +58,7 @@ namespace
         }
         switch (msg->type) {
         case SKSE::MessagingInterface::kPostLoad:
-            stt::skse::InstallEarlyHooks(g_startupConfig, g_mainThreadId);
+            stt::skse::InstallEarlyHooks(g_startupConfig, g_mainThreadId, g_iniPath);
             break;
         case SKSE::MessagingInterface::kDataLoaded:
             stt::skse::EnsureLateAttach();
@@ -93,15 +94,15 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 {
     g_mainThreadId = ::GetCurrentThreadId();
     std::string iniWarning;
-    const auto iniPath = GetIniPath();
-    g_startupConfig = stt::LoadConfigFromFile(iniPath, &iniWarning);
+    g_iniPath = GetIniPath();
+    g_startupConfig = stt::LoadConfigFromFile(g_iniPath, &iniWarning);
 
     InitializeLogging(g_startupConfig.logLevel);
     logger::info("{} {} starting (Skyrim {})", Plugin::NAME, Plugin::VERSION_STRING, a_skse->RuntimeVersion().string());
     if (!iniWarning.empty()) {
         logger::warn("[Config] {}", iniWarning);
     } else {
-        logger::info("[Config] Loaded {}", iniPath.string());
+        logger::info("[Config] Loaded {}", g_iniPath.string());
     }
 
     SKSE::Init(a_skse);

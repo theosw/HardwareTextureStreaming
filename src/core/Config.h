@@ -49,8 +49,11 @@ namespace stt
 
         // [Debug]
         bool compatibilityProbeOnly = false;
-        std::uint32_t toggleHotkey = 0x78; // VK_F9
-        std::uint32_t fadeTestHotkey = 0;
+        bool requireCtrlShift = true;
+        std::uint32_t toggleHotkey = 0x78;       // VK_F9  (Ctrl+Shift+F9)
+        std::uint32_t fadeTestHotkey = 0x79;     // VK_F10 (Ctrl+Shift+F10)
+        std::uint32_t reloadConfigHotkey = 0x7A; // VK_F11 (Ctrl+Shift+F11)
+        std::uint32_t statusHotkey = 0x77;       // VK_F8  (Ctrl+Shift+F8)
 
         [[nodiscard]] bool IsExcludedPath(std::string_view path) const;
     };
