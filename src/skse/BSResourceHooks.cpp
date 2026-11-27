@@ -1,13 +1,21 @@
 #include "skse/BSResourceHooks.h"
 
+#include "core/BsaIndex.h"
 #include "core/Config.h"
 #include "core/DDSParser.h"
+
+#include <Windows.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
 
 namespace stt::skse
 {
@@ -16,30 +24,32 @@ namespace stt::skse
         thread_local bool t_inInternalDdsRead = false;
         LoadPathCache g_loadPathCache;
         bool g_hooksInstalled = false;
+
         std::atomic<std::uint32_t> g_loggedLooseSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedArchiveSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedCompressedSamples{ 0 };
-        std::atomic<std::uint32_t> g_loggedFallbackSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedBsaIndexSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedBsaIndexedArchives{ 0 };
+        std::atomic<std::uint32_t> g_loggedBsaMissSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedBsaLayoutDiag{ 0 };
         std::atomic<std::uint32_t> g_loggedAsyncSamples{ 0 };
         std::atomic<std::uint64_t> g_unnamedDdsStreamCount{ 0 };
         std::atomic<std::uint64_t> g_asyncDdsCreateCount{ 0 };
+
+        struct CachedBsaEntry
+        {
+            std::string bsaPath;
+            std::shared_ptr<const BsaOffsetIndex> index; // null if extraction/parse failed
+        };
+
+        std::shared_mutex g_bsaCacheMutex;
+        std::unordered_map<const void*, CachedBsaEntry> g_bsaIndexCache;
 
         using DoReadFn = RE::BSResource::ErrorCode (*)(
             const RE::BSResource::Stream*,
             void*,
             std::uint64_t,
             std::uint64_t&);
-
-        using DoCloneFn = void (*)(
-            const RE::BSResource::Stream*,
-            RE::BSTSmartPointer<RE::BSResource::Stream>&);
-
-        using DoCreateStreamFn = RE::BSResource::ErrorCode (*)(
-            RE::BSResource::Location*,
-            const char*,
-            RE::BSTSmartPointer<RE::BSResource::Stream>&,
-            RE::BSResource::Location*&,
-            bool);
 
         using DoCreateAsyncStreamFn = RE::BSResource::ErrorCode (*)(
             RE::BSResource::Location*,
@@ -51,11 +61,6 @@ namespace stt::skse
         DoReadFn g_origLooseDoRead = nullptr;
         DoReadFn g_origArchiveDoRead = nullptr;
         DoReadFn g_origCompressedArchiveDoRead = nullptr;
-        DoCloneFn g_origArchiveDoClone = nullptr;
-        DoCloneFn g_origCompressedArchiveDoClone = nullptr;
-        DoCreateStreamFn g_origGlobalDoCreateStream = nullptr;
-        DoCreateStreamFn g_origGlobalPathsDoCreateStream = nullptr;
-        DoCreateStreamFn g_origLocationTreeDoCreateStream = nullptr;
         DoCreateAsyncStreamFn g_origGlobalDoCreateAsyncStream = nullptr;
         DoCreateAsyncStreamFn g_origLooseLocDoCreateAsyncStream = nullptr;
 
@@ -74,9 +79,256 @@ namespace stt::skse
                    std::tolower(static_cast<unsigned char>(path[len - 1])) == 's';
         }
 
+        bool IsPlausibleUserPtr(std::uintptr_t addr) noexcept
+        {
+            return addr >= 0x0000000000010000ULL &&
+                   addr <= 0x00007FFFFFFFFFFFULL &&
+                   (addr & 0x7ULL) == 0ULL;
+        }
+
+        // SEH-protected POD helper (no C++ unwinding objects) to safely read ArchiveStream::source
+        // and ArchiveStream::startOffset across AE (sizeof(Stream)==0x18) and SE (0x10).
+        bool TryReadArchiveStreamFields(
+            const void* streamPtr,
+            bool isAE,
+            const void*& outSource,
+            std::uint32_t& outStartOffset) noexcept
+        {
+            outSource = nullptr;
+            outStartOffset = 0u;
+            if (!streamPtr) {
+                return false;
+            }
+            const std::size_t sourceOff = isAE ? 0x18u : 0x10u;
+            const std::size_t startOff = isAE ? 0x20u : 0x18u;
+            __try {
+                const auto* base = static_cast<const std::uint8_t*>(streamPtr);
+                std::uintptr_t srcAddr = 0;
+                std::memcpy(&srcAddr, base + sourceOff, sizeof(srcAddr));
+                std::memcpy(&outStartOffset, base + startOff, sizeof(outStartOffset));
+                if (!IsPlausibleUserPtr(srcAddr)) {
+                    return false;
+                }
+                outSource = reinterpret_cast<const void*>(srcAddr);
+                return true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                outSource = nullptr;
+                outStartOffset = 0u;
+                return false;
+            }
+        }
+
+        // SEH-protected POD helper to resolve RE::Archive* from ArchiveStream::source and
+        // copy RE::BSFile::fileName (offset 0x64, max 260 bytes).
+        // Returns matchCase: 1 = direct RE::Archive*, 2 = interior RE::BSArchive* (-0x190),
+        // 3 = wrapper struct containing RE::Archive* in qwords[0..7], 0 = not found.
+        int TryExtractArchivePathFromSource(
+            const void* source,
+            std::uintptr_t archiveVtbl0,
+            char* outPath,
+            std::size_t outPathCap) noexcept
+        {
+            if (!source || !outPath || outPathCap == 0u) {
+                return 0;
+            }
+            outPath[0] = '\0';
+
+            __try {
+                const std::uint8_t* archiveBase = nullptr;
+                int matchCase = 0;
+
+                std::uintptr_t firstQword = 0;
+                std::memcpy(&firstQword, source, sizeof(firstQword));
+
+                if (archiveVtbl0 != 0u && firstQword == archiveVtbl0) {
+                    archiveBase = static_cast<const std::uint8_t*>(source);
+                    matchCase = 1;
+                } else {
+                    std::uint32_t magic = 0;
+                    std::memcpy(&magic, source, sizeof(magic));
+                    if (magic == 0x00415342u && archiveVtbl0 != 0u) { // "BSA\0" -> interior BSArchive* at +0x190
+                        const auto candAddr = reinterpret_cast<std::uintptr_t>(source) - 0x190u;
+                        if (IsPlausibleUserPtr(candAddr)) {
+                            std::uintptr_t candVtbl = 0;
+                            std::memcpy(&candVtbl, reinterpret_cast<const void*>(candAddr), sizeof(candVtbl));
+                            if (candVtbl == archiveVtbl0) {
+                                archiveBase = reinterpret_cast<const std::uint8_t*>(candAddr);
+                                matchCase = 2;
+                            }
+                        }
+                    }
+
+                    if (!archiveBase && archiveVtbl0 != 0u) {
+                        const auto* qwords = static_cast<const std::uintptr_t*>(source);
+                        for (std::size_t i = 0; i < 8u; ++i) {
+                            const std::uintptr_t cand = qwords[i];
+                            if (!IsPlausibleUserPtr(cand)) {
+                                continue;
+                            }
+                            std::uintptr_t candVtbl = 0;
+                            std::memcpy(&candVtbl, reinterpret_cast<const void*>(cand), sizeof(candVtbl));
+                            if (candVtbl == archiveVtbl0) {
+                                archiveBase = reinterpret_cast<const std::uint8_t*>(cand);
+                                matchCase = 3;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!archiveBase) {
+                    return 0;
+                }
+
+                // RE::Archive inherits RE::BSFile at offset 0x000; BSFile::fileName is at offset 0x64 (260 bytes).
+                static_assert(offsetof(RE::BSFile, fileName) == 0x64);
+                const char* rawName = reinterpret_cast<const char*>(archiveBase + offsetof(RE::BSFile, fileName));
+                std::size_t n = 0;
+                const std::size_t maxCopy = std::min<std::size_t>(260u, outPathCap - 1u);
+                while (n < maxCopy && rawName[n] != '\0') {
+                    outPath[n] = rawName[n];
+                    ++n;
+                }
+                outPath[n] = '\0';
+                return (n > 0u) ? matchCase : 0;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                outPath[0] = '\0';
+                return 0;
+            }
+        }
+
+        // SEH-protected diagnostic snapshot if source layout ever fails to match.
+        void TryReadDiagQwords(const void* ptr, std::array<std::uint64_t, 8>& out) noexcept
+        {
+            out.fill(0u);
+            if (!ptr) {
+                return;
+            }
+            __try {
+                std::memcpy(out.data(), ptr, sizeof(out));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                out.fill(0u);
+            }
+        }
+
+        std::string ResolvePathFromArchiveStream(
+            const RE::BSResource::Stream* self,
+            const char* sourceKind)
+        {
+            const void* source = nullptr;
+            std::uint32_t startOffset = 0u;
+            if (!TryReadArchiveStreamFields(self, REL::Module::IsAE(), source, startOffset) || !source) {
+                return {};
+            }
+
+            std::shared_ptr<const BsaOffsetIndex> index;
+            std::string bsaPath;
+            bool cacheHit = false;
+            {
+                std::shared_lock lk(g_bsaCacheMutex);
+                if (const auto it = g_bsaIndexCache.find(source); it != g_bsaIndexCache.end()) {
+                    index = it->second.index;
+                    bsaPath = it->second.bsaPath;
+                    cacheHit = true;
+                }
+            }
+
+            if (!cacheHit) {
+                static const std::uintptr_t s_archiveVtbl0 = RE::Archive::VTABLE[0].address();
+                char pathBuf[261]{};
+                const int matchCase = TryExtractArchivePathFromSource(source, s_archiveVtbl0, pathBuf, sizeof(pathBuf));
+
+                CachedBsaEntry entry{};
+                if (matchCase > 0 && pathBuf[0] != '\0') {
+                    entry.bsaPath = pathBuf;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto parsed = std::make_shared<BsaOffsetIndex>();
+                    if (BsaOffsetIndex::ParseFromFile(entry.bsaPath, *parsed)) {
+                        const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        entry.index = parsed;
+                        if (g_loggedBsaIndexedArchives.load(std::memory_order_relaxed) < 8u) {
+                            const auto idx = g_loggedBsaIndexedArchives.fetch_add(1, std::memory_order_relaxed);
+                            if (idx < 8u) {
+                                logger::info(
+                                    "[BSResourceHooks] Indexed BSA '{}' ({} DDS entries, case={}, {:.2f} ms)",
+                                    entry.bsaPath,
+                                    parsed->EntryCount(),
+                                    matchCase,
+                                    ms);
+                            }
+                        }
+                    } else if (g_loggedBsaLayoutDiag.load(std::memory_order_relaxed) < 4u) {
+                        const auto idx = g_loggedBsaLayoutDiag.fetch_add(1, std::memory_order_relaxed);
+                        if (idx < 4u) {
+                            logger::warn(
+                                "[BSResourceHooks] Failed to parse BSA header for '{}' (case={})",
+                                entry.bsaPath,
+                                matchCase);
+                        }
+                    }
+                } else if (g_loggedBsaLayoutDiag.load(std::memory_order_relaxed) < 2u) {
+                    const auto idx = g_loggedBsaLayoutDiag.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < 2u) {
+                        std::array<std::uint64_t, 8> sq{}, srcq{};
+                        TryReadDiagQwords(self, sq);
+                        TryReadDiagQwords(source, srcq);
+                        logger::warn(
+                            "[BSResourceHooks] Unrecognized {} source={:p} startOffset={} key={:#x} archiveVtbl0={:#x} | stream=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] source=[{:#x},{:#x},{:#x},{:#x}]",
+                            sourceKind,
+                            source,
+                            startOffset,
+                            self->DoGetKey(),
+                            s_archiveVtbl0,
+                            sq[0], sq[1], sq[2], sq[3], sq[4], sq[5],
+                            srcq[0], srcq[1], srcq[2], srcq[3]);
+                    }
+                }
+
+                index = entry.index;
+                bsaPath = entry.bsaPath;
+                std::unique_lock lk(g_bsaCacheMutex);
+                g_bsaIndexCache.try_emplace(source, std::move(entry));
+            }
+
+            if (!index) {
+                return {};
+            }
+
+            std::string resolved = index->LookupByStartOffset(startOffset);
+            if (!resolved.empty()) {
+                if (g_loggedBsaIndexSamples.load(std::memory_order_relaxed) < 6u) {
+                    const auto idx = g_loggedBsaIndexSamples.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < 6u) {
+                        logger::info(
+                            "[BSResourceHooks] Captured {} DDS (via BsaIndex '{}'): '{}'",
+                            sourceKind,
+                            bsaPath,
+                            resolved);
+                    }
+                }
+                return resolved;
+            }
+
+            if (g_loggedBsaMissSamples.load(std::memory_order_relaxed) < 4u) {
+                const auto idx = g_loggedBsaMissSamples.fetch_add(1, std::memory_order_relaxed);
+                if (idx < 4u) {
+                    logger::warn(
+                        "[BSResourceHooks] BsaIndex offset miss in '{}' ({}): startOffset={} key={:#x} entries={}",
+                        bsaPath,
+                        sourceKind,
+                        startOffset,
+                        self->DoGetKey(),
+                        index->EntryCount());
+                }
+            }
+            return {};
+        }
+
         void HandleObservedRead(
             const RE::BSResource::Stream* self,
             const char* sourceKind,
+            bool isArchiveStream,
             std::atomic<std::uint32_t>& sampleCounter,
             void* buffer,
             std::uint64_t bytesRead)
@@ -88,7 +340,7 @@ namespace stt::skse
                 self,
                 buffer,
                 static_cast<std::size_t>(bytesRead),
-                [self, sourceKind, &sampleCounter]() -> std::string {
+                [self, sourceKind, isArchiveStream, &sampleCounter]() -> std::string {
                     RE::BSFixedString name;
                     if (self->DoGetName(name) && !name.empty()) {
                         std::string s(name.c_str(), name.size());
@@ -101,17 +353,13 @@ namespace stt::skse
                         return s;
                     }
 
-                    // Fallback for embedNames=false BSAs (e.g. vanilla Skyrim - Textures*.bsa and most mod BSAs)
-                    // where ArchiveStream::DoGetName returns empty even though DoCreateStream received a_path.
-                    std::string mapped = g_loadPathCache.LookupStreamPath(self);
-                    if (!mapped.empty()) {
-                        if (g_loggedFallbackSamples.load(std::memory_order_relaxed) < 6u) {
-                            const auto idx = g_loggedFallbackSamples.fetch_add(1, std::memory_order_relaxed);
-                            if (idx < 6u) {
-                                logger::info("[BSResourceHooks] Captured {} DDS (via DoCreateStream): '{}'", sourceKind, mapped);
-                            }
+                    // Fallback for embedNames=false BSAs (vanilla Skyrim - Textures*.bsa and ~98% of mod BSAs)
+                    // where ArchiveStream::DoGetName returns empty.
+                    if (isArchiveStream) {
+                        std::string resolved = ResolvePathFromArchiveStream(self, sourceKind);
+                        if (!resolved.empty()) {
+                            return resolved;
                         }
-                        return mapped;
                     }
 
                     g_unnamedDdsStreamCount.fetch_add(1, std::memory_order_relaxed);
@@ -127,7 +375,7 @@ namespace stt::skse
         {
             const auto err = g_origLooseDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "LooseFile", g_loggedLooseSamples, a_buffer, a_read);
+                HandleObservedRead(self, "LooseFile", false, g_loggedLooseSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -140,7 +388,7 @@ namespace stt::skse
         {
             const auto err = g_origArchiveDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "Archive", g_loggedArchiveSamples, a_buffer, a_read);
+                HandleObservedRead(self, "Archive", true, g_loggedArchiveSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -153,80 +401,7 @@ namespace stt::skse
         {
             const auto err = g_origCompressedArchiveDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "CompressedArchive", g_loggedCompressedSamples, a_buffer, a_read);
-            }
-            return err;
-        }
-
-        void hk_ArchiveDoClone(
-            const RE::BSResource::Stream* self,
-            RE::BSTSmartPointer<RE::BSResource::Stream>& a_out)
-        {
-            g_origArchiveDoClone(self, a_out);
-            if (!t_inInternalDdsRead && self && a_out) {
-                if (const auto mapped = g_loadPathCache.LookupStreamPath(self); !mapped.empty()) {
-                    g_loadPathCache.RegisterStreamPath(a_out.get(), mapped);
-                }
-            }
-        }
-
-        void hk_CompressedArchiveDoClone(
-            const RE::BSResource::Stream* self,
-            RE::BSTSmartPointer<RE::BSResource::Stream>& a_out)
-        {
-            g_origCompressedArchiveDoClone(self, a_out);
-            if (!t_inInternalDdsRead && self && a_out) {
-                if (const auto mapped = g_loadPathCache.LookupStreamPath(self); !mapped.empty()) {
-                    g_loadPathCache.RegisterStreamPath(a_out.get(), mapped);
-                }
-            }
-        }
-
-        void RecordCreatedStream(const char* a_path, const RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream)
-        {
-            if (!t_inInternalDdsRead && a_stream && EndsWithDdsIgnoreCase(a_path)) {
-                g_loadPathCache.RegisterStreamPath(a_stream.get(), a_path);
-            }
-        }
-
-        RE::BSResource::ErrorCode hk_GlobalDoCreateStream(
-            RE::BSResource::Location* self,
-            const char* a_path,
-            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
-            RE::BSResource::Location*& a_location,
-            bool a_readOnly)
-        {
-            const auto err = g_origGlobalDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
-            if (err == RE::BSResource::ErrorCode::kNone) {
-                RecordCreatedStream(a_path, a_stream);
-            }
-            return err;
-        }
-
-        RE::BSResource::ErrorCode hk_GlobalPathsDoCreateStream(
-            RE::BSResource::Location* self,
-            const char* a_path,
-            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
-            RE::BSResource::Location*& a_location,
-            bool a_readOnly)
-        {
-            const auto err = g_origGlobalPathsDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
-            if (err == RE::BSResource::ErrorCode::kNone) {
-                RecordCreatedStream(a_path, a_stream);
-            }
-            return err;
-        }
-
-        RE::BSResource::ErrorCode hk_LocationTreeDoCreateStream(
-            RE::BSResource::Location* self,
-            const char* a_path,
-            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
-            RE::BSResource::Location*& a_location,
-            bool a_readOnly)
-        {
-            const auto err = g_origLocationTreeDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
-            if (err == RE::BSResource::ErrorCode::kNone) {
-                RecordCreatedStream(a_path, a_stream);
+                HandleObservedRead(self, "CompressedArchive", true, g_loggedCompressedSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -348,9 +523,7 @@ namespace stt::skse
             return;
         }
 
-        constexpr std::size_t kDoCreateStreamVFuncIndex = 0x03;
         constexpr std::size_t kDoCreateAsyncStreamVFuncIndex = 0x04;
-        constexpr std::size_t kDoCloneVFuncIndex = 0x05;
         constexpr std::size_t kDoReadVFuncIndex = 0x06;
 
         // On AE 1.6.x, LooseFileStream inherits a virtual LooseFileStreamBase at VTABLE[0],
@@ -366,34 +539,18 @@ namespace stt::skse
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::ArchiveStream::VTABLE[0] };
-            g_origArchiveDoClone = reinterpret_cast<DoCloneFn>(
-                vtbl.write_vfunc(kDoCloneVFuncIndex, &hk_ArchiveDoClone));
             g_origArchiveDoRead = reinterpret_cast<DoReadFn>(
                 vtbl.write_vfunc(kDoReadVFuncIndex, &hk_ArchiveDoRead));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::CompressedArchiveStream::VTABLE[0] };
-            g_origCompressedArchiveDoClone = reinterpret_cast<DoCloneFn>(
-                vtbl.write_vfunc(kDoCloneVFuncIndex, &hk_CompressedArchiveDoClone));
             g_origCompressedArchiveDoRead = reinterpret_cast<DoReadFn>(
                 vtbl.write_vfunc(kDoReadVFuncIndex, &hk_CompressedArchiveDoRead));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalLocations::VTABLE[0] };
-            g_origGlobalDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
-                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalDoCreateStream));
             g_origGlobalDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
                 vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream));
-        }
-        {
-            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalPaths::VTABLE[0] };
-            g_origGlobalPathsDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
-                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalPathsDoCreateStream));
-        }
-        {
-            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LocationTree::VTABLE[0] };
-            g_origLocationTreeDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
-                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_LocationTreeDoCreateStream));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LooseFileLocation::VTABLE[0] };
@@ -403,7 +560,7 @@ namespace stt::skse
 
         g_hooksInstalled = true;
         logger::info(
-            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream (DoRead+DoClone) + GlobalLocations/GlobalPaths/LocationTree (DoCreateStream)",
+            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream::DoRead (with lazy BsaOffsetIndex) + DoCreateAsyncStream",
             REL::Module::IsAE() ? 1 : 0);
     }
 

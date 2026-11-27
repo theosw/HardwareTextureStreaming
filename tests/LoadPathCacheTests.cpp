@@ -1,3 +1,4 @@
+#include "core/BsaIndex.h"
 #include "core/LoadPathCache.h"
 
 #include "core/DDSParser.h"
@@ -5,6 +6,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 TEST_CASE("LoadPathCache captures single-shot DDS reads and matches sRGB/canonical formats", "[loadpath]")
@@ -98,4 +101,169 @@ TEST_CASE("LoadPathCache captures split DX10 header + mip0 reads and ignores non
     cache.RegisterStreamPath(&bsaStream, "Data\\Textures\\DLC02\\Armor\\StahlrimLight\\Stahlrim_Armor_Light_Male_Boots.dds");
     REQUIRE(cache.LookupStreamPath(&bsaStream) == "textures\\dlc02\\armor\\stahlrimlight\\stahlrim_armor_light_male_boots.dds");
     REQUIRE(cache.LookupStreamPath(&split4Stream).empty());
+}
+
+namespace
+{
+    struct SyntheticBsaFile
+    {
+        std::string folder;
+        std::string fileName;
+        std::uint32_t offset = 0;
+        std::uint32_t sizeField = 0; // bit 30 toggles default compression
+    };
+
+    std::vector<std::uint8_t> BuildSyntheticBsa(
+        std::uint32_t version,
+        std::uint32_t archiveFlags,
+        const std::vector<SyntheticBsaFile>& files)
+    {
+        struct FolderGroup
+        {
+            std::string name;
+            std::vector<const SyntheticBsaFile*> items;
+        };
+        std::vector<FolderGroup> folders;
+        for (const auto& f : files) {
+            auto it = std::find_if(folders.begin(), folders.end(), [&](const FolderGroup& g) {
+                return g.name == f.folder;
+            });
+            if (it == folders.end()) {
+                folders.push_back(FolderGroup{ f.folder, { &f } });
+            } else {
+                it->items.push_back(&f);
+            }
+        }
+
+        std::uint32_t totalFolderNameLen = 0;
+        for (const auto& g : folders) {
+            totalFolderNameLen += static_cast<std::uint32_t>(g.name.size() + 1u);
+        }
+
+        std::string fileNamesBlob;
+        for (const auto& g : folders) {
+            for (const auto* f : g.items) {
+                fileNamesBlob.append(f->fileName);
+                fileNamesBlob.push_back('\0');
+            }
+        }
+
+        std::vector<std::uint8_t> buf;
+        auto pushU16 = [&](std::uint16_t v) {
+            const auto pos = buf.size();
+            buf.resize(pos + 2u);
+            std::memcpy(buf.data() + pos, &v, 2u);
+        };
+        auto pushU32 = [&](std::uint32_t v) {
+            const auto pos = buf.size();
+            buf.resize(pos + 4u);
+            std::memcpy(buf.data() + pos, &v, 4u);
+        };
+        auto pushU64 = [&](std::uint64_t v) {
+            const auto pos = buf.size();
+            buf.resize(pos + 8u);
+            std::memcpy(buf.data() + pos, &v, 8u);
+        };
+
+        // 36-byte BSA header
+        pushU32(0x00415342u); // "BSA\0"
+        pushU32(version);
+        pushU32(36u); // offset
+        pushU32(archiveFlags);
+        pushU32(static_cast<std::uint32_t>(folders.size()));
+        pushU32(static_cast<std::uint32_t>(files.size()));
+        pushU32(totalFolderNameLen);
+        pushU32(static_cast<std::uint32_t>(fileNamesBlob.size()));
+        pushU16(0x0002u); // textures flag
+        pushU16(0u);
+
+        // Folder records
+        for (const auto& g : folders) {
+            pushU64(0u); // hash
+            pushU32(static_cast<std::uint32_t>(g.items.size()));
+            if (version >= 105u) {
+                pushU32(0u); // pad
+                pushU64(0u); // offset
+            } else {
+                pushU32(0u); // offset
+            }
+        }
+
+        // Folder blocks
+        for (const auto& g : folders) {
+            buf.push_back(static_cast<std::uint8_t>(g.name.size() + 1u));
+            buf.insert(buf.end(), g.name.begin(), g.name.end());
+            buf.push_back(0u);
+            for (const auto* f : g.items) {
+                pushU64(0u); // file hash
+                pushU32(f->sizeField);
+                pushU32(f->offset);
+            }
+        }
+
+        // File names block
+        buf.insert(buf.end(), fileNamesBlob.begin(), fileNamesBlob.end());
+        return buf;
+    }
+}
+
+TEST_CASE("BsaOffsetIndex parses v105/v104 BSAs and resolves uncompressed, compressed (+4), and embedNames offsets", "[bsa]")
+{
+    // v105 compressed embedNames=false BSA (like vanilla Skyrim - Textures*.bsa / Stalhrim Armors)
+    const auto bsa105 = BuildSyntheticBsa(
+        105u,
+        0x00000007u, // dirNames | fileNames | defaultCompressed
+        {
+            { "textures\\dlc02\\armor\\stahlrimlight", "stahlrim_armor_light_male_boots.dds", 4785u, 138249u },
+            { "textures\\actors\\character\\male", "malehead.dds", 200000u, 0x40000000u | 524288u }, // toggled -> uncompressed
+            { "meshes\\clutter", "bucket.nif", 900000u, 4096u }, // non-DDS must be filtered out
+        });
+
+    stt::BsaOffsetIndex idx;
+    REQUIRE(stt::BsaOffsetIndex::ParseFromHeaderBytes(bsa105, idx));
+    REQUIRE(idx.Version() == 105u);
+    REQUIRE_FALSE(idx.HasEmbedNames());
+    REQUIRE(idx.EntryCount() == 2u);
+
+    // Compressed entry matches both record.offset and record.offset + 4 (post uncompressedSize prefix)
+    REQUIRE(idx.LookupByStartOffset(4785u) == "textures\\dlc02\\armor\\stahlrimlight\\stahlrim_armor_light_male_boots.dds");
+    REQUIRE(idx.LookupByStartOffset(4789u) == "textures\\dlc02\\armor\\stahlrimlight\\stahlrim_armor_light_male_boots.dds");
+    REQUIRE(idx.LookupByStartOffset(4790u).empty());
+
+    // Uncompressed (toggled) entry matches exact offset only, not +4
+    REQUIRE(idx.LookupByStartOffset(200000u) == "textures\\actors\\character\\male\\malehead.dds");
+    REQUIRE(idx.LookupByStartOffset(200004u).empty());
+
+    // Non-DDS entry is excluded
+    REQUIRE(idx.LookupByStartOffset(900000u).empty());
+
+    // v104 legacy BSA + ParseFromFile round-trip
+    const auto bsa104 = BuildSyntheticBsa(
+        104u,
+        0x00000103u, // dirNames | fileNames | embedNames (uncompressed)
+        {
+            { "textures\\clutter\\common\\", "lampgeneric01.DDS", 10000u, 65536u },
+        });
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "stt_test_v104.bsa";
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bsa104.data()), static_cast<std::streamsize>(bsa104.size()));
+    }
+
+    stt::BsaOffsetIndex fileIdx;
+    REQUIRE(stt::BsaOffsetIndex::ParseFromFile(tmpPath.string(), fileIdx));
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    REQUIRE(fileIdx.Version() == 104u);
+    REQUIRE(fileIdx.HasEmbedNames());
+    REQUIRE(fileIdx.EntryCount() == 1u);
+    // EmbedNames: record.offset + 1 + len("textures\clutter\common\lampgeneric01.DDS") = 10000 + 42
+    REQUIRE(fileIdx.LookupByStartOffset(10042u) == "textures\\clutter\\common\\lampgeneric01.DDS");
+
+    // Truncated/invalid header must fail cleanly without crashing
+    stt::BsaOffsetIndex badIdx;
+    std::vector<std::uint8_t> truncated(bsa105.begin(), bsa105.begin() + 40);
+    REQUIRE_FALSE(stt::BsaOffsetIndex::ParseFromHeaderBytes(truncated, badIdx));
 }

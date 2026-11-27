@@ -24,6 +24,8 @@ find_package(directxmath CONFIG REQUIRED)
 # Pure + D3D11.2 core library (no Skyrim dependency; fully unit & GPU tested)
 # ---------------------------------------------------------------------------
 add_library(SkyrimTiledTexturesCore STATIC
+    src/core/BsaIndex.h
+    src/core/BsaIndex.cpp
     src/core/Config.h
     src/core/Config.cpp
     src/core/DDSParser.h
