@@ -268,8 +268,8 @@ namespace stt
             std::uint32_t alwaysResidentMip) const noexcept;
 
         bool InitializeEntryOnGpu(TiledTextureEntry& entry, const PendingInit& init);
-        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation, bool noOverwrite = true);
-        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation, bool noOverwrite = true);
+        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation, bool noOverwrite = false);
+        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation, bool noOverwrite = false);
         void UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
         bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
         bool EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId);

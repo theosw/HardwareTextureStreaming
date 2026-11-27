@@ -758,7 +758,9 @@ namespace stt
             actualTopMip = um;
         }
 
-        // 3. Upload subresource payloads for all mapped mips (standard + packed tail).
+        // 3. Barrier before writing into newly mapped (potentially reclaimed) pool tiles,
+        //    upload subresource payloads, then barrier before shaders sample the texture.
+        m_context2->TiledResourceBarrier(nullptr, entry.texture);
         for (const auto& up : init.mips) {
             if (up.mipIndex < actualTopMip) {
                 continue;
@@ -771,6 +773,7 @@ namespace stt
                 up.rowPitch,
                 up.slicePitch);
         }
+        m_context2->TiledResourceBarrier(entry.texture, entry.texture);
 
         entry.mappedTopMip = actualTopMip;
         entry.targetMip = actualTopMip;
@@ -1046,6 +1049,7 @@ namespace stt
                     m_tilePool.FreeImmediate(*alloc);
                     break;
                 }
+                m_context2->TiledResourceBarrier(nullptr, e.texture);
                 m_context2->UpdateSubresource(
                     e.texture,
                     mip,
@@ -1058,6 +1062,7 @@ namespace stt
             }
 
             if (newTopMip < e.mappedTopMip) {
+                m_context2->TiledResourceBarrier(e.texture, e.texture);
                 e.mappedTopMip = newTopMip;
                 // Keep currentMinLod where it was so AdvanceMinLodFades smoothly interpolates down to newTopMip!
                 // If fadeDurationMs == 0, snap immediately.
@@ -1275,15 +1280,18 @@ namespace stt
             0,
             D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
 
-        // 2. Atomically remap this subresource to the low-offset tiles (Flags=0 preserves ordering).
+        // 2. Atomically remap this subresource to the low-offset tiles (Flags=0 preserves ordering)
+        //    and issue a D3D11.2 TiledResourceBarrier before writing into reclaimed backing tiles.
         TileAllocation oldAlloc = std::move(ms.allocation);
         if (!MapStandardMip(entry, mipIndex, *newAlloc, /*noOverwrite=*/false)) {
             ms.allocation = std::move(oldAlloc);
             m_tilePool.FreeImmediate(*newAlloc);
             return false;
         }
+        m_context2->TiledResourceBarrier(nullptr, entry.texture);
 
-        // 3. Copy texels from the scratch buffer into the newly mapped low-offset tiles.
+        // 3. Copy texels from the scratch buffer into the newly mapped low-offset tiles,
+        //    then barrier so subsequent shader reads observe the relocated tiles cleanly.
         m_context2->CopyTiles(
             entry.texture,
             &coord,
@@ -1291,6 +1299,7 @@ namespace stt
             m_compactScratchBuffer.Get(),
             0,
             D3D11_TILE_COPY_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+        m_context2->TiledResourceBarrier(entry.texture, entry.texture);
 
         m_tilePool.ScheduleFree(std::move(oldAlloc), m_frameIndex + kTileReclaimFenceFrames);
         m_totalCompactedTiles.fetch_add(mipTiles, std::memory_order_relaxed);
@@ -1354,10 +1363,12 @@ namespace stt
             m_tilePool.FreeImmediate(*newAlloc);
             return false;
         }
+        m_context2->TiledResourceBarrier(nullptr, entry.texture);
 
         for (UINT i = 0; i < packedMipCount; ++i) {
             m_context2->CopySubresourceRegion(entry.texture, firstPacked + i, 0, 0, 0, tmpTex.Get(), i, nullptr);
         }
+        m_context2->TiledResourceBarrier(entry.texture, entry.texture);
 
         m_tilePool.ScheduleFree(std::move(oldAlloc), m_frameIndex + kTileReclaimFenceFrames);
         m_totalCompactedTiles.fetch_add(tailTiles, std::memory_order_relaxed);
