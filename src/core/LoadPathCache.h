@@ -30,7 +30,7 @@ namespace stt
     class LoadPathCache
     {
     public:
-        static constexpr std::size_t kDefaultMaxEntries = 4096;
+        static constexpr std::size_t kDefaultMaxEntries = 16384;
 
         explicit LoadPathCache(std::size_t maxEntries = kDefaultMaxEntries);
 
