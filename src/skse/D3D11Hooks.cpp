@@ -187,6 +187,18 @@ namespace stt::skse
 
         void PollDebugHotkeys()
         {
+            // Only listen to hotkeys while Skyrim is the focused foreground window so single-press keys
+            // (F8/F10/PageUp/PageDown) never fire while alt-tabbed into other apps.
+            const HWND fg = ::GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (!fg || ::GetWindowThreadProcessId(fg, &fgPid) == 0 || fgPid != ::GetCurrentProcessId()) {
+                g_prevStatusKeyDown = false;
+                g_prevToggleKeyDown = false;
+                g_prevFadeTestKeyDown = false;
+                g_prevReloadKeyDown = false;
+                return;
+            }
+
             const bool modifiersOk = !g_config.requireCtrlShift ||
                 (((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
                  ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0));

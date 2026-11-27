@@ -44,16 +44,19 @@ namespace stt
             "cubemaps\\",
             "effects\\",
             "water\\",
+            "decals\\",
             "actors\\character\\facegendata\\",
+            "actors\\character\\overlays\\",
+            "actors\\character\\eyes\\",
         };
 
         // [Debug]
         bool compatibilityProbeOnly = false;
-        bool requireCtrlShift = true;
-        std::uint32_t toggleHotkey = 0x78;       // VK_F9  (Ctrl+Shift+F9)
-        std::uint32_t fadeTestHotkey = 0x79;     // VK_F10 (Ctrl+Shift+F10)
-        std::uint32_t reloadConfigHotkey = 0x7A; // VK_F11 (Ctrl+Shift+F11)
-        std::uint32_t statusHotkey = 0x77;       // VK_F8  (Ctrl+Shift+F8)
+        bool requireCtrlShift = false;
+        std::uint32_t statusHotkey = 0x77;       // VK_F8
+        std::uint32_t toggleHotkey = 0x79;       // VK_F10
+        std::uint32_t fadeTestHotkey = 0x21;     // VK_PRIOR (Page Up)
+        std::uint32_t reloadConfigHotkey = 0x22; // VK_NEXT  (Page Down)
 
         [[nodiscard]] bool IsExcludedPath(std::string_view path) const;
     };

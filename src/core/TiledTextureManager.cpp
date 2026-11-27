@@ -1106,7 +1106,8 @@ namespace stt
 
     bool TiledTextureManager::EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId)
     {
-        if (!m_allowExistingTextureOps.load(std::memory_order_acquire)) {
+        if (!m_allowExistingTextureOps.load(std::memory_order_acquire) ||
+            !m_streamingEnabled.load(std::memory_order_relaxed)) {
             return false;
         }
         struct Candidate
@@ -1417,7 +1418,11 @@ namespace stt
                 }
 
                 // 2. Queue async mip promotion reads when demand exceeds currently mapped resolution.
-                if (e.ddsVerified && !e.readInFlight && e.targetMip < e.mappedTopMip) {
+                // When streaming is paused (forced full-res), stop queuing once the tile pool is full to prevent thrashing.
+                const bool pausedAndPoolFull =
+                    !m_streamingEnabled.load(std::memory_order_relaxed) &&
+                    m_tilePool.AvailableTiles() == 0;
+                if (!pausedAndPoolFull && e.ddsVerified && !e.readInFlight && e.targetMip < e.mappedTopMip) {
                     e.readInFlight = true;
                     e.requestedTopMip = e.targetMip;
                     ReadRequest req{};
