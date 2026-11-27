@@ -790,6 +790,16 @@ namespace stt
         }
         entry.ddsPath = NormalizeTexturePath(rawDdsPath);
         entry.excluded = m_config.IsExcludedPath(entry.ddsPath);
+        if (m_lateBoundLogCount < 12u) {
+            ++m_lateBoundLogCount;
+            spdlog::info(
+                "[TiledTextures] Late-bound (missed loadCap): '{}' ({}x{}, mips={}, fmt={})",
+                entry.ddsPath,
+                entry.width,
+                entry.height,
+                entry.mipLevels,
+                static_cast<std::uint32_t>(entry.format));
+        }
     }
 
     void TiledTextureManager::RecordDemand(
@@ -970,6 +980,17 @@ namespace stt
                     e.ddsVerified = true;
                 } else {
                     e.ddsVerifyFailed = true;
+                    if (m_verifyFailureLogCount < 10u) {
+                        ++m_verifyFailureLogCount;
+                        spdlog::warn(
+                            "[TiledTextures] DDS verify failed: '{}' ({}x{}, mips={}, fmt={}): {}",
+                            e.ddsPath,
+                            e.width,
+                            e.height,
+                            e.mipLevels,
+                            static_cast<std::uint32_t>(e.format),
+                            item.error);
+                    }
                 }
                 continue;
             }

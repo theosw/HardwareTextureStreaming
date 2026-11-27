@@ -33,5 +33,6 @@ namespace stt::skse
     void ClearLoadPathCache();
     [[nodiscard]] std::uint64_t GetLoadPathObservedCount() noexcept;
     [[nodiscard]] std::uint64_t GetLoadPathHitCount() noexcept;
+    [[nodiscard]] std::uint64_t GetLoadPathParseFailCount() noexcept;
     [[nodiscard]] std::uint64_t GetAsyncDdsCreateCount() noexcept;
 }

@@ -339,5 +339,7 @@ namespace stt
         std::atomic<std::uint64_t> m_totalLoadCaptured{ 0 };
         std::atomic<std::uint64_t> m_totalCompactedTiles{ 0 };
         std::uint32_t m_readFailureLogCount = 0;
+        std::uint32_t m_lateBoundLogCount = 0;
+        std::uint32_t m_verifyFailureLogCount = 0;
     };
 }

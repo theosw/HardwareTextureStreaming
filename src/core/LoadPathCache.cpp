@@ -21,7 +21,8 @@ namespace stt
         {
             const LoadPathCache* owner = nullptr;
             const void* streamId = nullptr;
-            bool waitingForDx10Ext = false;
+            std::uint32_t headerBytesFilled = 0; // 4 = got magic, 128 = waiting for DX10 ext, 148/128+parsed = waiting for mip 0
+            bool headerParsed = false;
             std::array<std::uint8_t, kDDSHeaderMaxBytes> headerBuf{};
             std::string normalizedPath;
             DDSHeaderInfo header{};
@@ -86,47 +87,96 @@ namespace stt
         std::size_t bytesRead,
         const std::function<std::string()>& resolvePath)
     {
-        if (!streamId || !buffer || bytesRead < 16u) {
+        if (!streamId || !buffer || bytesRead < 4u) {
             return;
         }
 
         const auto* bytes = static_cast<const std::uint8_t*>(buffer);
 
-        // 1. Continuation of a split DDS read on the same stream & thread.
+        // 1. Continuation of a split DDS read on the same stream & thread (e.g., 4+124+20+mip0 or 128+20+mip0).
         if (t_pending.owner == this && t_pending.streamId == streamId) {
-            if (t_pending.waitingForDx10Ext) {
-                if (bytesRead >= 20u) {
-                    std::memcpy(t_pending.headerBuf.data() + 128, bytes, 20u);
-                    if (auto hdr = ParseDDSHeader(std::span<const std::uint8_t>(t_pending.headerBuf.data(), 148u))) {
-                        t_pending.waitingForDx10Ext = false;
-                        t_pending.header = std::move(*hdr);
-                        m_observedDds.fetch_add(1, std::memory_order_relaxed);
-                        if (bytesRead >= 20u + 16u) {
-                            const std::uint64_t h = HashMip0Prefix(bytes + 20u, bytesRead - 20u);
-                            InsertEntry(t_pending.header, std::move(t_pending.normalizedPath), h);
-                            t_pending = {};
-                        }
+            if (!t_pending.headerParsed) {
+                if (t_pending.headerBytesFilled < 128u) {
+                    const std::size_t need = 128u - t_pending.headerBytesFilled;
+                    const std::size_t take = std::min(need, bytesRead);
+                    std::memcpy(t_pending.headerBuf.data() + t_pending.headerBytesFilled, bytes, take);
+                    t_pending.headerBytesFilled += static_cast<std::uint32_t>(take);
+                    bytes += take;
+                    bytesRead -= take;
+                    if (t_pending.headerBytesFilled < 128u) {
                         return;
                     }
                 }
-                t_pending = {};
+
+                std::uint32_t fourCC = 0;
+                std::memcpy(&fourCC, t_pending.headerBuf.data() + 84, sizeof(fourCC));
+                const bool isDx10 = (fourCC == kDx10FourCC);
+                const std::size_t targetHdrLen = isDx10 ? 148u : 128u;
+
+                if (t_pending.headerBytesFilled < targetHdrLen) {
+                    const std::size_t need = targetHdrLen - t_pending.headerBytesFilled;
+                    const std::size_t take = std::min(need, bytesRead);
+                    std::memcpy(t_pending.headerBuf.data() + t_pending.headerBytesFilled, bytes, take);
+                    t_pending.headerBytesFilled += static_cast<std::uint32_t>(take);
+                    bytes += take;
+                    bytesRead -= take;
+                    if (t_pending.headerBytesFilled < targetHdrLen) {
+                        return;
+                    }
+                }
+
+                auto hdr = ParseDDSHeader(std::span<const std::uint8_t>(t_pending.headerBuf.data(), targetHdrLen));
+                if (!hdr || hdr->isCubemap || hdr->isVolume || hdr->mipCount <= 1u) {
+                    if (!hdr) {
+                        m_parseFailures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    t_pending = {};
+                    return;
+                }
+                t_pending.header = std::move(*hdr);
+                t_pending.headerParsed = true;
+                m_observedDds.fetch_add(1, std::memory_order_relaxed);
+
+                if (bytesRead >= 16u) {
+                    const std::uint64_t h = HashMip0Prefix(bytes, bytesRead);
+                    InsertEntry(t_pending.header, std::move(t_pending.normalizedPath), h);
+                    t_pending = {};
+                }
                 return;
             }
 
             // Waiting for mip-0 bytes immediately after the header read.
-            const std::uint64_t h = HashMip0Prefix(bytes, bytesRead);
-            InsertEntry(t_pending.header, std::move(t_pending.normalizedPath), h);
+            if (bytesRead >= 16u) {
+                const std::uint64_t h = HashMip0Prefix(bytes, bytesRead);
+                InsertEntry(t_pending.header, std::move(t_pending.normalizedPath), h);
+            }
             t_pending = {};
             return;
         }
 
         // 2. Fast reject any non-DDS read (first 4 bytes != 'DDS ').
-        if (bytesRead < 128u) {
-            return;
-        }
         std::uint32_t magic = 0;
         std::memcpy(&magic, bytes, sizeof(magic));
         if (magic != kDdsMagic) {
+            return;
+        }
+
+        // Resolve and normalize stream name only once we've confirmed a 'DDS ' magic header.
+        const std::string rawPath = resolvePath ? resolvePath() : std::string{};
+        std::string normPath = NormalizeTexturePath(rawPath);
+        if (normPath.empty()) {
+            return;
+        }
+
+        // Split header read starting with < 128 bytes (e.g. 4-byte magic read first).
+        if (bytesRead < 128u) {
+            t_pending = {};
+            t_pending.owner = this;
+            t_pending.streamId = streamId;
+            t_pending.headerBytesFilled = static_cast<std::uint32_t>(bytesRead);
+            t_pending.headerParsed = false;
+            std::memcpy(t_pending.headerBuf.data(), bytes, bytesRead);
+            t_pending.normalizedPath = std::move(normPath);
             return;
         }
 
@@ -134,19 +184,13 @@ namespace stt
         std::memcpy(&fourCC, bytes + 84, sizeof(fourCC));
         const bool isDx10 = (fourCC == kDx10FourCC);
 
-        // Resolve and normalize stream name only once we've confirmed a 'DDS ' header.
-        const std::string rawPath = resolvePath ? resolvePath() : std::string{};
-        std::string normPath = NormalizeTexturePath(rawPath);
-        if (normPath.empty()) {
-            return;
-        }
-
         if (isDx10 && bytesRead < 148u) {
             t_pending = {};
             t_pending.owner = this;
             t_pending.streamId = streamId;
-            t_pending.waitingForDx10Ext = true;
-            std::memcpy(t_pending.headerBuf.data(), bytes, 128u);
+            t_pending.headerBytesFilled = static_cast<std::uint32_t>(bytesRead);
+            t_pending.headerParsed = false;
+            std::memcpy(t_pending.headerBuf.data(), bytes, bytesRead);
             t_pending.normalizedPath = std::move(normPath);
             return;
         }
@@ -154,6 +198,9 @@ namespace stt
         const std::size_t hdrLen = isDx10 ? 148u : 128u;
         auto hdr = ParseDDSHeader(std::span<const std::uint8_t>(bytes, hdrLen));
         if (!hdr || hdr->isCubemap || hdr->isVolume || hdr->mipCount <= 1u) {
+            if (!hdr) {
+                m_parseFailures.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
 
@@ -170,7 +217,8 @@ namespace stt
         t_pending = {};
         t_pending.owner = this;
         t_pending.streamId = streamId;
-        t_pending.waitingForDx10Ext = false;
+        t_pending.headerBytesFilled = static_cast<std::uint32_t>(hdrLen);
+        t_pending.headerParsed = true;
         t_pending.normalizedPath = std::move(normPath);
         t_pending.header = std::move(*hdr);
     }

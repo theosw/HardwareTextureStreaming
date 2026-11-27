@@ -63,6 +63,10 @@ namespace stt
         {
             return m_lookupHits.load(std::memory_order_relaxed);
         }
+        [[nodiscard]] std::uint64_t ParseFailCount() const noexcept
+        {
+            return m_parseFailures.load(std::memory_order_relaxed);
+        }
 
     private:
         struct Fingerprint
@@ -95,6 +99,7 @@ namespace stt
         std::unordered_map<Fingerprint, CapturedDds, FingerprintHash> m_map;
         std::deque<Fingerprint> m_fifo;
         std::atomic<std::uint64_t> m_observedDds{ 0 };
+        std::atomic<std::uint64_t> m_parseFailures{ 0 };
         mutable std::atomic<std::uint64_t> m_lookupHits{ 0 };
     };
 }

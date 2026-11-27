@@ -18,6 +18,7 @@ namespace stt::skse
         bool g_hooksInstalled = false;
         std::atomic<std::uint32_t> g_loggedLooseSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedArchiveSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedCompressedSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedAsyncSamples{ 0 };
         std::atomic<std::uint64_t> g_asyncDdsCreateCount{ 0 };
 
@@ -38,6 +39,7 @@ namespace stt::skse
         DoReadFn g_origArchiveDoRead = nullptr;
         DoReadFn g_origCompressedArchiveDoRead = nullptr;
         DoCreateAsyncStreamFn g_origGlobalDoCreateAsyncStream = nullptr;
+        DoCreateAsyncStreamFn g_origLooseLocDoCreateAsyncStream = nullptr;
 
         bool EndsWithDdsIgnoreCase(const char* path) noexcept
         {
@@ -57,27 +59,26 @@ namespace stt::skse
         void HandleObservedRead(
             const RE::BSResource::Stream* self,
             const char* sourceKind,
-            bool isLoose,
+            std::atomic<std::uint32_t>& sampleCounter,
             void* buffer,
             std::uint64_t bytesRead)
         {
-            if (t_inInternalDdsRead || !self || !buffer || bytesRead < 16u) {
+            if (t_inInternalDdsRead || !self || !buffer || bytesRead < 4u) {
                 return;
             }
             g_loadPathCache.ObserveStreamRead(
                 self,
                 buffer,
                 static_cast<std::size_t>(bytesRead),
-                [self, sourceKind, isLoose]() -> std::string {
+                [self, sourceKind, &sampleCounter]() -> std::string {
                     RE::BSFixedString name;
                     if (!self->DoGetName(name) || name.empty()) {
                         return {};
                     }
                     std::string s(name.c_str(), name.size());
-                    auto& sampleCounter = isLoose ? g_loggedLooseSamples : g_loggedArchiveSamples;
-                    if (sampleCounter.load(std::memory_order_relaxed) < 5u) {
+                    if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
                         const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
-                        if (idx < 5u) {
+                        if (idx < 4u) {
                             logger::info("[BSResourceHooks] Captured {} DDS sample: '{}'", sourceKind, s);
                         }
                     }
@@ -93,7 +94,7 @@ namespace stt::skse
         {
             const auto err = g_origLooseDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "LooseFile", true, a_buffer, a_read);
+                HandleObservedRead(self, "LooseFile", g_loggedLooseSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -106,7 +107,7 @@ namespace stt::skse
         {
             const auto err = g_origArchiveDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "Archive", false, a_buffer, a_read);
+                HandleObservedRead(self, "Archive", g_loggedArchiveSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -119,7 +120,7 @@ namespace stt::skse
         {
             const auto err = g_origCompressedArchiveDoRead(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
-                HandleObservedRead(self, "CompressedArchive", false, a_buffer, a_read);
+                HandleObservedRead(self, "CompressedArchive", g_loggedCompressedSamples, a_buffer, a_read);
             }
             return err;
         }
@@ -194,7 +195,28 @@ namespace stt::skse
                 if (g_loggedAsyncSamples.load(std::memory_order_relaxed) < 5u) {
                     const auto idx = g_loggedAsyncSamples.fetch_add(1, std::memory_order_relaxed);
                     if (idx < 5u) {
-                        logger::info("[BSResourceHooks] Captured AsyncStream DDS sample: '{}'", a_path);
+                        logger::info("[BSResourceHooks] Captured GlobalLocations::DoCreateAsyncStream DDS: '{}'", a_path);
+                    }
+                }
+                PeekAsyncDdsForCache(a_path);
+            }
+            return err;
+        }
+
+        RE::BSResource::ErrorCode hk_LooseLocDoCreateAsyncStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::AsyncStream>& a_out,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origLooseLocDoCreateAsyncStream(self, a_path, a_out, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
+                g_asyncDdsCreateCount.fetch_add(1, std::memory_order_relaxed);
+                if (g_loggedAsyncSamples.load(std::memory_order_relaxed) < 5u) {
+                    const auto idx = g_loggedAsyncSamples.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < 5u) {
+                        logger::info("[BSResourceHooks] Captured LooseFileLocation::DoCreateAsyncStream DDS: '{}'", a_path);
                     }
                 }
                 PeekAsyncDdsForCache(a_path);
@@ -249,10 +271,15 @@ namespace stt::skse
             g_origGlobalDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
                 vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream));
         }
+        {
+            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LooseFileLocation::VTABLE[0] };
+            g_origLooseLocDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
+                vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_LooseLocDoCreateAsyncStream));
+        }
 
         g_hooksInstalled = true;
         logger::info(
-            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream::DoRead + GlobalLocations::DoCreateAsyncStream",
+            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream::DoRead + GlobalLocations/LooseFileLocation::DoCreateAsyncStream",
             REL::Module::IsAE() ? 1 : 0);
     }
 
@@ -289,6 +316,11 @@ namespace stt::skse
     std::uint64_t GetLoadPathHitCount() noexcept
     {
         return g_loadPathCache.HitCount();
+    }
+
+    std::uint64_t GetLoadPathParseFailCount() noexcept
+    {
+        return g_loadPathCache.ParseFailCount();
     }
 
     std::uint64_t GetAsyncDdsCreateCount() noexcept
