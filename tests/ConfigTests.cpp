@@ -10,6 +10,11 @@ TEST_CASE("NormalizeTexturePath canonicalizes slashes, case, and data prefix", "
             "textures\\clutter\\rope.dds");
     REQUIRE(stt::NormalizeTexturePath("INTERFACE/HUDMenu.dds") ==
             "interface\\hudmenu.dds");
+    // Preserve legitimate inner "\data\" folders under textures\ while stripping rooted "...\data\textures\" prefixes.
+    REQUIRE(stt::NormalizeTexturePath("textures/mymod/data/panel.dds") ==
+            "textures\\mymod\\data\\panel.dds");
+    REQUIRE(stt::NormalizeTexturePath("D:\\Games\\LoreRim\\Data\\Textures\\MyMod\\Data\\Panel.dds") ==
+            "textures\\mymod\\data\\panel.dds");
 }
 
 TEST_CASE("Config parses INI overrides, hex hotkeys, clamping, and exclusions", "[config]")
@@ -23,6 +28,7 @@ StatsIntervalSeconds = 5
 [TilePool]
 PoolBudgetMB = 1536
 ChunkSizeMB = 50
+EnableCompaction = false
 
 [Streaming]
 MinStreamDimension = 2048
@@ -51,6 +57,7 @@ ToggleHotkey = 0x7A
     REQUIRE(cfg.statsIntervalSeconds == 5.0);
     REQUIRE(cfg.poolBudgetMB == 1536);
     REQUIRE(cfg.chunkSizeMB == 48); // Rounded down to multiple of 16
+    REQUIRE_FALSE(cfg.enableCompaction);
     REQUIRE(cfg.minStreamDimension == 2048);
     REQUIRE(cfg.minResidentDimension == 128);
     REQUIRE(cfg.maxResidentDimension == 2048);

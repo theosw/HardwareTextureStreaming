@@ -296,7 +296,7 @@ TEST_CASE("D3D11.2 TiledTextureManager end-to-end GPU streaming, smooth MinLOD f
     REQUIRE(evictedPixel[2] == 255);
     REQUIRE(evictedPixel[3] == 255);
 
-    // After 3 fence frames, evicted tiles return to the pool.
+    // After GPU-fenced frames, evicted tiles return to the pool.
     REQUIRE(manager.GetTelemetry().pool.liveTiles == tilesAtStart);
 
     // 4. Destroy texture -> verify DestroySentinel reclaims 100% of tiles after GPU-fenced frames!
@@ -912,9 +912,116 @@ void main(uint3 id : SV_DispatchThreadID)
         loadCapturedTex.Reset();
         context->ClearState();
         context->Flush();
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 60; ++i) {
             manager.TickRenderThread(0.016);
+            context->Flush();
+            const auto cur = manager.GetTelemetry();
+            if (cur.trackedTextures == 0 && cur.pool.pendingFreeTiles == 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         manager.Shutdown();
+    }
+
+    // Part C: Regression coverage for H1 (no eviction while readInFlight), H3 (BindTexturePath mismatch rebinds),
+    // M2 (failing ReadMips caps retries), and ApplyRuntimeConfig / SetStreamingEnabled on a FL 11_0 device (Tier 1).
+    {
+        ComPtr<ID3D11Device> dev110;
+        ComPtr<ID3D11DeviceContext> ctx110;
+        const D3D_FEATURE_LEVEL fl110[] = { D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL outFl = D3D_FEATURE_LEVEL_11_0;
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fl110, 1,
+                D3D11_SDK_VERSION, &dev110, &outFl, &ctx110)) && dev110 && ctx110) {
+            struct FailingReadMipsReader final : public stt::IDDSFileReader
+            {
+                stt::DDSHeaderInfo validHdr{};
+                std::atomic<int> readMipsCalls{ 0 };
+                std::atomic<int> readHeaderCalls{ 0 };
+
+                std::optional<stt::DDSHeaderInfo> ReadHeader(std::string_view, std::string*) override
+                {
+                    readHeaderCalls.fetch_add(1, std::memory_order_relaxed);
+                    return validHdr;
+                }
+                bool ReadMips(std::string_view, const stt::DDSHeaderInfo&, std::uint32_t, std::uint32_t,
+                    std::vector<stt::ReadMipPayload>&, std::string* err) override
+                {
+                    readMipsCalls.fetch_add(1, std::memory_order_relaxed);
+                    if (err) *err = "simulated read failure";
+                    return false;
+                }
+            };
+
+            const auto hdrBytes = stt::BuildDX10DDSHeader(kDim, kDim, kMips, DXGI_FORMAT_R8G8B8A8_UNORM);
+            const auto parsedHdr = stt::ParseDDSHeader(hdrBytes);
+            REQUIRE(parsedHdr.has_value());
+
+            auto reader = std::make_shared<FailingReadMipsReader>();
+            reader->validHdr = *parsedHdr;
+
+            stt::Config cfg{};
+            cfg.poolBudgetMB = 32;
+            cfg.chunkSizeMB = 16;
+            cfg.minStreamDimension = 512;
+            cfg.minResidentDimension = 256;
+            cfg.enableCompaction = false;
+            cfg.workerThreads = 1;
+
+            stt::TiledTextureManager manager;
+            REQUIRE(manager.Initialize(dev110.Get(), ctx110.Get(), cfg, reader));
+            manager.SetDeferAllGpuInits(false);
+            manager.SetAllowExistingTextureOps(true);
+
+            // H3: Start with wrong load-captured path, then BindTexturePath with authoritative path -> must rebind & re-verify!
+            ComPtr<ID3D11Texture2D> tex;
+            REQUIRE(manager.TryCreateTiledTexture(
+                &DirectCreateTexture2D, dev110.Get(), &texDesc, subresources.data(), &tex,
+                "textures\\wrong_capture.dds", &*parsedHdr));
+            REQUIRE(manager.GetTextureMappedTopMip(tex.Get()) == 2u);
+
+            manager.BindTexturePath(tex.Get(), "textures\\authoritative_real.dds");
+            // Wait for re-verification of the authoritative path.
+            for (int i = 0; i < 20 && reader->readHeaderCalls.load() == 0; ++i) {
+                manager.TickRenderThread(0.016);
+                ctx110->Flush();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            REQUIRE(reader->readHeaderCalls.load() == 1);
+
+            // ApplyRuntimeConfig live toggle + SetStreamingEnabled(false) -> demands promotion,
+            // and M2 must cap failing ReadMips retries at <= 3 instead of looping every frame!
+            cfg.enableCompaction = true;
+            cfg.lodBias = -0.5f;
+            manager.ApplyRuntimeConfig(cfg);
+            manager.SetStreamingEnabled(false);
+
+            for (int i = 0; i < 400; ++i) {
+                manager.TickRenderThread(0.016);
+                ctx110->Flush();
+                if (i < 10) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+            REQUIRE(reader->readMipsCalls.load() >= 1);
+            REQUIRE(reader->readMipsCalls.load() <= 3);
+
+            tex.Reset();
+            ctx110->ClearState();
+            ctx110->Flush();
+            for (int i = 0; i < 60; ++i) {
+                manager.TickRenderThread(0.016);
+                ctx110->Flush();
+                const auto cur = manager.GetTelemetry();
+                if (cur.trackedTextures == 0 && cur.pool.pendingFreeTiles == 0) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            REQUIRE(manager.GetTelemetry().trackedTextures == 0);
+            REQUIRE(manager.GetTelemetry().pool.liveTiles == 0);
+            REQUIRE(manager.GetTelemetry().pool.pendingFreeTiles == 0);
+            manager.Shutdown();
+        }
     }
 }

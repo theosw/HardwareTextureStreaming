@@ -74,6 +74,7 @@ namespace stt
             const auto rawChunk = static_cast<std::uint32_t>(std::clamp<long>(
                 ini.GetLongValue("TilePool", "ChunkSizeMB", static_cast<long>(cfg.chunkSizeMB)), 16L, 512L));
             cfg.chunkSizeMB = std::max<std::uint32_t>(16u, (rawChunk / 16u) * 16u);
+            cfg.enableCompaction = ini.GetBoolValue("TilePool", "EnableCompaction", cfg.enableCompaction);
 
             cfg.minStreamDimension = static_cast<std::uint32_t>(std::clamp<long>(
                 ini.GetLongValue("Streaming", "MinStreamDimension", static_cast<long>(cfg.minStreamDimension)), 256L, 16384L));
@@ -127,14 +128,24 @@ namespace stt
                 prevSlash = false;
             }
         }
-        // Strip absolute or relative "...\data\" prefix if present so paths consistently start with "textures\..."
+        // Strip absolute or relative "...\data\" prefix if present without clobbering
+        // legitimate inner "...\data\..." subfolders under "textures\".
+        constexpr std::string_view kSlashDataTextures = "\\data\\textures\\";
+        constexpr std::string_view kDataPrefix = "data\\";
         constexpr std::string_view kSlashDataSlash = "\\data\\";
-        if (const auto pos = out.rfind(kSlashDataSlash); pos != std::string::npos) {
-            out.erase(0, pos + kSlashDataSlash.size());
+        if (const auto dtPos = out.find(kSlashDataTextures); dtPos != std::string::npos) {
+            out.erase(0, dtPos + kSlashDataSlash.size());
+        } else if (out.size() >= kDataPrefix.size() && out.compare(0, kDataPrefix.size(), kDataPrefix) == 0) {
+            out.erase(0, kDataPrefix.size());
         } else {
-            constexpr std::string_view kDataPrefix = "data\\";
-            if (out.size() >= kDataPrefix.size() && out.compare(0, kDataPrefix.size(), kDataPrefix) == 0) {
-                out.erase(0, kDataPrefix.size());
+            // Only strip "\data\" on absolute/rooted paths (e.g. "c:\...\data\foo.dds" or "\data\foo.dds").
+            const bool isRooted =
+                (!out.empty() && out[0] == '\\') ||
+                (out.size() >= 2u && out[1] == ':');
+            if (isRooted) {
+                if (const auto pos = out.find(kSlashDataSlash); pos != std::string::npos) {
+                    out.erase(0, pos + kSlashDataSlash.size());
+                }
             }
         }
         return out;

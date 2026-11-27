@@ -66,11 +66,19 @@ TEST_CASE("ParseDDSHeader decodes legacy DXT1 header", "[dds]")
     REQUIRE(parsed->mips[0].byteSize == 512ULL * 1024); // 1024x1024 BC1 = 0.5 MiB
 }
 
-TEST_CASE("ParseDDSHeader rejects corrupt buffers", "[dds]")
+TEST_CASE("ParseDDSHeader rejects corrupt buffers and absurd mipMapCount", "[dds]")
 {
     std::vector<std::uint8_t> bad(64, 0);
     std::string err;
     REQUIRE_FALSE(stt::ParseDDSHeader(bad, &err).has_value());
+    REQUIRE_FALSE(err.empty());
+
+    // Corrupt mipMapCount (> 15) must fail cleanly instead of throwing bad_alloc on vector::reserve.
+    auto hugeMips = stt::BuildDX10DDSHeader(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM);
+    const std::uint32_t absurdMipCount = 0x7FFFFFFFu;
+    std::memcpy(hugeMips.data() + 28, &absurdMipCount, sizeof(absurdMipCount));
+    err.clear();
+    REQUIRE_FALSE(stt::ParseDDSHeader(hugeMips, &err).has_value());
     REQUIRE_FALSE(err.empty());
 }
 

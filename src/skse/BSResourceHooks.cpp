@@ -86,6 +86,40 @@ namespace stt::skse
                    (addr & 0x7ULL) == 0ULL;
         }
 
+        // M9: Verify memory is committed and readable (and NOT PAGE_GUARD / PAGE_NOACCESS)
+        // via VirtualQuery before dereferencing speculative candidate pointers so we can never
+        // consume another thread's stack guard page. Runs only once per unique archive (cached).
+        bool IsReadableMemory(std::uintptr_t addr, std::size_t byteCount) noexcept
+        {
+            if (!IsPlausibleUserPtr(addr) || byteCount == 0u || addr > (UINTPTR_MAX - byteCount)) {
+                return false;
+            }
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (::VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+                return false;
+            }
+            if (mbi.State != MEM_COMMIT) {
+                return false;
+            }
+            if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+                return false;
+            }
+            const DWORD baseProt = mbi.Protect & 0xFFu;
+            const bool readable =
+                baseProt == PAGE_READONLY ||
+                baseProt == PAGE_READWRITE ||
+                baseProt == PAGE_WRITECOPY ||
+                baseProt == PAGE_EXECUTE_READ ||
+                baseProt == PAGE_EXECUTE_READWRITE ||
+                baseProt == PAGE_EXECUTE_WRITECOPY;
+            if (!readable) {
+                return false;
+            }
+            const auto regionStart = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+            const auto regionEnd = regionStart + mbi.RegionSize;
+            return addr >= regionStart && (addr + byteCount) <= regionEnd;
+        }
+
         // SEH-protected POD helper (no C++ unwinding objects) to safely read ArchiveStream::source
         // and ArchiveStream::startOffset across AE (sizeof(Stream)==0x18) and SE (0x10).
         bool TryReadArchiveStreamFields(
@@ -132,7 +166,11 @@ namespace stt::skse
             std::size_t outPathCap) noexcept
         {
             static_assert(offsetof(RE::BSFile, fileName) == 0x64);
-            const char* rawName = reinterpret_cast<const char*>(archiveBase + offsetof(RE::BSFile, fileName));
+            const auto nameAddr = reinterpret_cast<std::uintptr_t>(archiveBase) + offsetof(RE::BSFile, fileName);
+            if (!IsReadableMemory(nameAddr, 260u)) {
+                return false;
+            }
+            const char* rawName = reinterpret_cast<const char*>(nameAddr);
             std::size_t n = 0;
             const std::size_t maxCopy = std::min<std::size_t>(260u, outPathCap - 1u);
             while (n < maxCopy && rawName[n] != '\0') {
@@ -152,7 +190,7 @@ namespace stt::skse
             std::size_t outPathCap,
             const RE::BSResource::Stream*& outLooseStream) noexcept
         {
-            if (!IsPlausibleUserPtr(addr)) {
+            if (!IsReadableMemory(addr, 0x40u)) {
                 return 0;
             }
             const auto* ptr = reinterpret_cast<const std::uint8_t*>(addr);
@@ -167,7 +205,7 @@ namespace stt::skse
             // Case 2: RE::Archive* interior NiRefObject base (VTABLE[1] at +0x180)
             if (vtbls.archiveVtbl1 != 0u && firstQword == vtbls.archiveVtbl1 && addr > 0x180u) {
                 const auto baseAddr = addr - 0x180u;
-                if (IsPlausibleUserPtr(baseAddr)) {
+                if (IsReadableMemory(baseAddr, sizeof(std::uintptr_t))) {
                     std::uintptr_t baseVtbl = 0;
                     std::memcpy(&baseVtbl, reinterpret_cast<const void*>(baseAddr), sizeof(baseVtbl));
                     if (baseVtbl == vtbls.archiveVtbl0) {
@@ -181,7 +219,7 @@ namespace stt::skse
             std::memcpy(&magic, ptr, sizeof(magic));
             if (magic == 0x00415342u && vtbls.archiveVtbl0 != 0u && addr > 0x190u) {
                 const auto baseAddr = addr - 0x190u;
-                if (IsPlausibleUserPtr(baseAddr)) {
+                if (IsReadableMemory(baseAddr, sizeof(std::uintptr_t))) {
                     std::uintptr_t baseVtbl = 0;
                     std::memcpy(&baseVtbl, reinterpret_cast<const void*>(baseAddr), sizeof(baseVtbl));
                     if (baseVtbl == vtbls.archiveVtbl0) {
@@ -228,10 +266,15 @@ namespace stt::skse
             }
             outPath[0] = '\0';
 
+            const auto sourceAddr = reinterpret_cast<std::uintptr_t>(source);
+            if (!IsReadableMemory(sourceAddr, sizeof(std::uintptr_t) * 8u)) {
+                return 0;
+            }
+
             __try {
                 // Direct check on source itself.
                 if (const int c = MatchSingleArchiveObject(
-                        reinterpret_cast<std::uintptr_t>(source), vtbls, outPath, outPathCap, outLooseStream);
+                        sourceAddr, vtbls, outPath, outPathCap, outLooseStream);
                     c > 0) {
                     return c;
                 }
@@ -241,7 +284,7 @@ namespace stt::skse
                 constexpr std::array<std::size_t, 8> kOrder{ 1u, 0u, 2u, 3u, 4u, 5u, 6u, 7u };
                 for (const std::size_t idx : kOrder) {
                     const std::uintptr_t cand = qwords[idx];
-                    if (!IsPlausibleUserPtr(cand)) {
+                    if (!IsReadableMemory(cand, 0x40u)) {
                         continue;
                     }
                     if (const int c = MatchSingleArchiveObject(cand, vtbls, outPath, outPathCap, outLooseStream); c > 0) {
@@ -251,11 +294,11 @@ namespace stt::skse
 
                 // One more level of indirection through source[1] (in case source[1] wraps Archive*/Stream*).
                 const std::uintptr_t s1 = qwords[1];
-                if (IsPlausibleUserPtr(s1)) {
+                if (IsReadableMemory(s1, sizeof(std::uintptr_t) * 8u)) {
                     const auto* s1q = reinterpret_cast<const std::uintptr_t*>(s1);
                     for (std::size_t i = 0; i < 8u; ++i) {
                         const std::uintptr_t cand = s1q[i];
-                        if (!IsPlausibleUserPtr(cand)) {
+                        if (!IsReadableMemory(cand, 0x40u)) {
                             continue;
                         }
                         if (const int c = MatchSingleArchiveObject(cand, vtbls, outPath, outPathCap, outLooseStream); c > 0) {
@@ -275,7 +318,7 @@ namespace stt::skse
         void TryReadDiagQwords(const void* ptr, std::array<std::uint64_t, 8>& out) noexcept
         {
             out.fill(0u);
-            if (!ptr) {
+            if (!ptr || !IsReadableMemory(reinterpret_cast<std::uintptr_t>(ptr), sizeof(out))) {
                 return;
             }
             __try {
@@ -292,7 +335,7 @@ namespace stt::skse
                 return;
             }
             outHint[0] = '\0';
-            if (!ptr || !IsPlausibleUserPtr(reinterpret_cast<std::uintptr_t>(ptr))) {
+            if (!ptr || !IsReadableMemory(reinterpret_cast<std::uintptr_t>(ptr), 0x180u)) {
                 return;
             }
             __try {

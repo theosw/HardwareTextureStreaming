@@ -115,11 +115,13 @@ namespace stt
         void EndSceneScanPass();
 
         // Executes render-thread work once per frame (inside BSGraphics::Renderer::Begin or test loop):
+        // - probes owner refcounts and processes destroyed textures safely on the render thread
+        // - reclaims GPU-event-fenced freed tiles (>= 8 frames + hardware query retirement)
         // - drains newly created off-thread tiled textures
-        // - reclaims 3-frame-fenced freed tiles
         // - applies completed async DDS mip uploads within UploadBudgetMBPerFrame
         // - smoothly interpolates SetResourceMinLOD
         // - evicts cold/over-budget top mips
+        // - compacts and trims the tile pool when enabled
         // - queues highest-priority async DDS promotion reads
         void TickRenderThread(double deltaSeconds);
 
@@ -186,6 +188,7 @@ namespace stt
             Microsoft::WRL::ComPtr<ID3D11Texture2D> textureRef; // Strong ref keeps texture alive until GPU init finishes
             std::uint32_t initialTopMip = 0;
             std::uint32_t reservedTiles = 0;
+            std::uint32_t retryCount = 0;
             std::vector<InitialMipUpload> mips;
         };
 
@@ -209,6 +212,9 @@ namespace stt
             std::uint64_t entryId = 0;
             bool headerVerifyOnly = false;
             bool success = false;
+            std::uint32_t firstMip = 0;
+            std::uint32_t lastMip = 0;
+            std::uint32_t requeueCount = 0;
             DDSHeaderInfo verifiedHeader{};
             std::vector<ReadMipPayload> payloads;
             std::string error;
@@ -217,8 +223,10 @@ namespace stt
         struct TiledTextureEntry
         {
             std::uint64_t id = 0;
-            ID3D11Texture2D* texture = nullptr; // Non-owning; guarded by DestroySentinel
+            ID3D11Texture2D* texture = nullptr;                 // Raw key for m_ptrToId
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> textureRef; // Strong ref eliminates off-thread UAF; released on render thread when refcount drops to 1
             std::atomic<bool> destroyed{ false };
+            bool releasedByOwner = false;
 
             std::uint32_t width = 0;
             std::uint32_t height = 0;
@@ -255,6 +263,8 @@ namespace stt
             double lastNeededHighTime = 0.0;
             bool readInFlight = false;
             std::uint32_t requestedTopMip = 0;
+            std::uint8_t readFailureCount = 0;
+            std::uint64_t nextRetryFrame = 0;
         };
 
         [[nodiscard]] bool IsCandidateDesc(const D3D11_TEXTURE2D_DESC& desc) const noexcept;
@@ -356,5 +366,6 @@ namespace stt
         std::uint32_t m_readFailureLogCount = 0;
         std::uint32_t m_lateBoundLogCount = 0;
         std::uint32_t m_verifyFailureLogCount = 0;
+        std::uint32_t m_pathMismatchLogCount = 0;
     };
 }

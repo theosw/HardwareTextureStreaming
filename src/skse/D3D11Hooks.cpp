@@ -19,6 +19,8 @@ namespace stt::skse
 
         std::mutex g_attachMutex;
         bool g_deviceAttached = false;
+        std::atomic<ID3D11Device*> g_attachedDevice{ nullptr };
+        std::atomic<bool> g_acceptTiledCreations{ true };
         bool g_rendererBeginHooked = false;
         bool g_rendererEndHooked = false;
 
@@ -97,28 +99,42 @@ namespace stt::skse
             return true;
         }
 
+        // Acquires g_renderFrameMutex ONLY around the raw driver CreateTexture2D(MISC_TILED) call
+        // (not across TryCreateTiledTexture's multi-MB initialData memcpy), keeping lock hold time ~10 us.
+        HRESULT STDMETHODCALLTYPE LockedCreateTiledTexture2D(
+            ID3D11Device* device,
+            const D3D11_TEXTURE2D_DESC* desc,
+            const D3D11_SUBRESOURCE_DATA* initialData,
+            ID3D11Texture2D** ppTexture2D)
+        {
+            std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
+            if (!frameLock.try_lock_for(std::chrono::milliseconds(25))) {
+                g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
+                return E_PENDING;
+            }
+            return g_origCreateTexture2D(device, desc, initialData, ppTexture2D);
+        }
+
         HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(
             ID3D11Device* device,
             const D3D11_TEXTURE2D_DESC* desc,
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D)
         {
-            if (g_manager.IsSupported() && g_manager.IsCandidateForTiled(desc, initialData)) {
-                // Pure in-memory lookup (zero disk I/O) BEFORE taking the render-frame lock.
+            // M5: Only intercept textures created on our attached Skyrim D3D11 device.
+            // H4: Decline new tiled creations while unfocused or in Alt-Tab cooldown.
+            if (device == g_attachedDevice.load(std::memory_order_acquire) &&
+                g_acceptTiledCreations.load(std::memory_order_acquire) &&
+                g_manager.IsSupported() &&
+                g_manager.IsCandidateForTiled(desc, initialData)) {
+                // Pure in-memory lookup (zero disk I/O) BEFORE taking any driver lock.
                 const auto captured = LookupCapturedDds(desc, initialData);
                 const std::string_view knownPath = captured ? std::string_view(captured->normalizedPath) : std::string_view{};
                 const DDSHeaderInfo* knownHeader = captured ? &captured->header : nullptr;
 
-                // Keep CreateTexture2D(MISC_TILED) outside the active Renderer::Begin..End window
-                // (including ENB/TRP Present). Bounded wait guarantees zero deadlocks.
-                std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
-                if (frameLock.try_lock_for(std::chrono::milliseconds(25))) {
-                    if (g_manager.TryCreateTiledTexture(
-                            g_origCreateTexture2D, device, desc, initialData, ppTexture2D, knownPath, knownHeader)) {
-                        return S_OK;
-                    }
-                } else {
-                    g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
+                if (g_manager.TryCreateTiledTexture(
+                        &LockedCreateTiledTexture2D, device, desc, initialData, ppTexture2D, knownPath, knownHeader)) {
+                    return S_OK;
                 }
             }
             return g_origCreateTexture2D(device, desc, initialData, ppTexture2D);
@@ -147,11 +163,13 @@ namespace stt::skse
             g_scanner.Configure(g_config);
 
             // Hook ID3D11Device::CreateTexture2D (vtable slot 5).
+            g_attachedDevice.store(device, std::memory_order_release);
             void* origPtr = nullptr;
             if (PatchVTableSlot(device, 5, reinterpret_cast<void*>(&hk_CreateTexture2D), &origPtr) && origPtr) {
                 g_origCreateTexture2D = reinterpret_cast<CreateTexture2DFn>(origPtr);
                 logger::info("[D3D11Hooks] Hooked ID3D11Device::CreateTexture2D (vtable slot 5)");
             } else {
+                g_attachedDevice.store(nullptr, std::memory_order_release);
                 logger::error("[D3D11Hooks] Failed to hook ID3D11Device::CreateTexture2D");
                 g_manager.Shutdown();
             }
@@ -263,6 +281,7 @@ namespace stt::skse
                     g_manager.ApplyRuntimeConfig(reloaded);
                     g_scanner.Configure(reloaded);
                     g_config.statsIntervalSeconds = reloaded.statsIntervalSeconds;
+                    g_config.enableCompaction = reloaded.enableCompaction;
                     g_config.minResidentDimension = reloaded.minResidentDimension;
                     g_config.maxResidentDimension = reloaded.maxResidentDimension;
                     g_config.safetyMultiplier = reloaded.safetyMultiplier;
@@ -413,6 +432,12 @@ namespace stt::skse
                         g_focusSettleRemainingSec = 3.0;
                     }
                 }
+
+                // H4: Also decline new tiled creations (falling back to normal textures) while unfocused or
+                // during the Alt-Tab focus-return cooldown so DrainPendingInits/ResizeTilePool stay quiet.
+                g_acceptTiledCreations.store(
+                    isForeground && g_focusSettleRemainingSec <= 0.0,
+                    std::memory_order_release);
 
                 const bool inTransition = IsLoadingOrMenuTransition();
                 if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {

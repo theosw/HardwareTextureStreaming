@@ -25,19 +25,20 @@ namespace stt
     // Fast 64-bit FNV-1a hash of up to the first 64 bytes of a DDS mip-0 payload.
     [[nodiscard]] std::uint64_t HashMip0Prefix(const void* data, std::size_t byteSize) noexcept;
 
+    // Stronger 64-bit FNV-1a hash sampling four deterministic 64-byte windows across the full
+    // mip-0 payload (0%, 25%, 50%, 75%) to avoid collisions on flat corners/alpha/glow maps.
+    [[nodiscard]] std::uint64_t HashMip0Sampled(const void* data, std::size_t byteSize) noexcept;
+
     // Thread-safe bounded cache correlating DDS files read through BSResource streams
     // with subsequent ID3D11Device::CreateTexture2D calls (even across threads).
+    // Fingerprints that ever observe two different normalized paths are marked ambiguous and
+    // declined on Lookup so CreateTexture2D never binds the wrong asset path.
     class LoadPathCache
     {
     public:
         static constexpr std::size_t kDefaultMaxEntries = 16384;
 
         explicit LoadPathCache(std::size_t maxEntries = kDefaultMaxEntries);
-
-        // Associates an open BSResource::Stream pointer with its asset path captured at
-        // DoCreateStream time (needed for embedNames=false BSAs where Stream::DoGetName is empty).
-        void RegisterStreamPath(const void* streamId, std::string_view rawPath);
-        [[nodiscard]] std::string LookupStreamPath(const void* streamId) const;
 
         // Observes a stream read buffer. Only parses headers and invokes resolvePath when
         // the buffer starts with the 'DDS ' magic (or continues a split header/mip-0 read
@@ -49,7 +50,8 @@ namespace stt
             const std::function<std::string()>& resolvePath);
 
         // Looks up a captured DDS path & parsed header matching CreateTexture2D's descriptor
-        // and mip-0 payload prefix hash. Pure in-memory lookup (zero disk I/O).
+        // and mip-0 payload hash. Pure in-memory lookup (zero disk I/O).
+        // Returns std::nullopt if not found or if the fingerprint is ambiguous.
         [[nodiscard]] std::optional<CapturedDds> Lookup(
             std::uint32_t width,
             std::uint32_t height,
@@ -71,6 +73,10 @@ namespace stt
         [[nodiscard]] std::uint64_t ParseFailCount() const noexcept
         {
             return m_parseFailures.load(std::memory_order_relaxed);
+        }
+        [[nodiscard]] std::uint64_t AmbiguousCollisionCount() const noexcept
+        {
+            return m_ambiguousCollisions.load(std::memory_order_relaxed);
         }
 
     private:
@@ -97,17 +103,36 @@ namespace stt
             }
         };
 
-        void InsertEntry(const DDSHeaderInfo& header, std::string normalizedPath, std::uint64_t mip0Hash);
+        struct CacheValue
+        {
+            CapturedDds dds;
+            bool ambiguous = false;
+        };
+
+        using MapType = std::unordered_map<Fingerprint, CacheValue, FingerprintHash>;
+
+        void InsertIntoMap(
+            MapType& map,
+            std::deque<Fingerprint>& fifo,
+            const DDSHeaderInfo& header,
+            const std::string& normalizedPath,
+            std::uint64_t mip0Hash);
+
+        void InsertEntry(
+            const DDSHeaderInfo& header,
+            std::string normalizedPath,
+            std::uint64_t fullSampledHash,
+            std::uint64_t prefixHash);
 
         std::size_t m_maxEntries = kDefaultMaxEntries;
         mutable std::mutex m_mutex;
-        std::unordered_map<Fingerprint, CapturedDds, FingerprintHash> m_map;
-        std::deque<Fingerprint> m_fifo;
-        mutable std::mutex m_streamMutex;
-        std::unordered_map<const void*, std::string> m_streamPaths;
-        std::deque<const void*> m_streamFifo;
+        MapType m_fullMap;
+        std::deque<Fingerprint> m_fullFifo;
+        MapType m_prefixMap;
+        std::deque<Fingerprint> m_prefixFifo;
         std::atomic<std::uint64_t> m_observedDds{ 0 };
         std::atomic<std::uint64_t> m_parseFailures{ 0 };
+        std::atomic<std::uint64_t> m_ambiguousCollisions{ 0 };
         mutable std::atomic<std::uint64_t> m_lookupHits{ 0 };
     };
 }

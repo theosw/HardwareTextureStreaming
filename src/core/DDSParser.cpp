@@ -383,6 +383,12 @@ namespace stt
         DDSHeaderInfo info{};
         info.width = hdr.width;
         info.height = hdr.height;
+        // Clamp mipCount to D3D11's max (15 mips covers up to 16384x16384) so corrupt DDS headers
+        // cannot trigger huge vector::reserve allocations inside BSResource::Stream::DoRead.
+        if (hdr.mipMapCount > 15u) {
+            if (errorOut) *errorOut = "Invalid DDS mipMapCount (> 15)";
+            return std::nullopt;
+        }
         info.mipCount = std::max<std::uint32_t>(1u, hdr.mipMapCount);
         info.isCubemap = (hdr.caps2 & kDDSCAPS2_CUBEMAP) != 0;
         info.isVolume = (hdr.caps2 & kDDSCAPS2_VOLUME) != 0;

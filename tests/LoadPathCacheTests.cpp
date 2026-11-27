@@ -95,12 +95,48 @@ TEST_CASE("LoadPathCache captures split DX10 header + mip0 reads and ignores non
     const auto hit4 = cache.Lookup(1024, 1024, 11, DXGI_FORMAT_BC3_UNORM_SRGB, mip0b.data(), mip0b.size());
     REQUIRE(hit4.has_value());
     REQUIRE(hit4->normalizedPath == "textures\\clutter\\barrel01.dds");
+}
 
-    // Stream path registration fallback (for embedNames=false BSAs where Stream::DoGetName returns empty).
-    int bsaStream = 0;
-    cache.RegisterStreamPath(&bsaStream, "Data\\Textures\\DLC02\\Armor\\StahlrimLight\\Stahlrim_Armor_Light_Male_Boots.dds");
-    REQUIRE(cache.LookupStreamPath(&bsaStream) == "textures\\dlc02\\armor\\stahlrimlight\\stahlrim_armor_light_male_boots.dds");
-    REQUIRE(cache.LookupStreamPath(&split4Stream).empty());
+TEST_CASE("LoadPathCache distinguishes flat-corner textures via full mip-0 sampling and rejects true collisions", "[loadpath]")
+{
+    stt::LoadPathCache cache(128);
+
+    // Two 64x64 BC7 textures (mip0 = 4096 bytes) that share an IDENTICAL first 64 bytes (flat corner)
+    // but differ in the middle of mip 0. Full-mip0 sampled hashing must keep them distinct!
+    const auto hdr = stt::BuildDX10DDSHeader(64, 64, 7, DXGI_FORMAT_BC7_UNORM);
+    const auto parsed = stt::ParseDDSHeader(hdr);
+    REQUIRE(parsed.has_value());
+    const std::size_t mip0Bytes = static_cast<std::size_t>(parsed->mips[0].byteSize);
+    REQUIRE(mip0Bytes == 4096u);
+
+    std::vector<std::uint8_t> texA(hdr.size() + mip0Bytes, 0x00);
+    std::memcpy(texA.data(), hdr.data(), hdr.size());
+    texA[hdr.size() + 2048] = 0xAA;
+
+    std::vector<std::uint8_t> texB(hdr.size() + mip0Bytes, 0x00);
+    std::memcpy(texB.data(), hdr.data(), hdr.size());
+    texB[hdr.size() + 2048] = 0xBB;
+
+    int streamA = 1, streamB = 2;
+    cache.ObserveStreamRead(&streamA, texA.data(), texA.size(), [] { return std::string("textures\\armor\\recolor_a.dds"); });
+    cache.ObserveStreamRead(&streamB, texB.data(), texB.size(), [] { return std::string("textures\\armor\\recolor_b.dds"); });
+
+    const auto hitA = cache.Lookup(64, 64, 7, DXGI_FORMAT_BC7_UNORM, texA.data() + hdr.size(), mip0Bytes);
+    const auto hitB = cache.Lookup(64, 64, 7, DXGI_FORMAT_BC7_UNORM, texB.data() + hdr.size(), mip0Bytes);
+    REQUIRE(hitA.has_value());
+    REQUIRE(hitB.has_value());
+    REQUIRE(hitA->normalizedPath == "textures\\armor\\recolor_a.dds");
+    REQUIRE(hitB->normalizedPath == "textures\\armor\\recolor_b.dds");
+
+    // Two different paths with IDENTICAL full mip-0 payload must mark the fingerprint ambiguous -> Lookup returns nullopt!
+    int streamC = 3, streamD = 4;
+    std::vector<std::uint8_t> blackGlow(hdr.size() + mip0Bytes, 0x00);
+    std::memcpy(blackGlow.data(), hdr.data(), hdr.size());
+    cache.ObserveStreamRead(&streamC, blackGlow.data(), blackGlow.size(), [] { return std::string("textures\\glow\\black1.dds"); });
+    cache.ObserveStreamRead(&streamD, blackGlow.data(), blackGlow.size(), [] { return std::string("textures\\glow\\black2.dds"); });
+
+    REQUIRE(cache.AmbiguousCollisionCount() >= 1u);
+    REQUIRE_FALSE(cache.Lookup(64, 64, 7, DXGI_FORMAT_BC7_UNORM, blackGlow.data() + hdr.size(), mip0Bytes).has_value());
 }
 
 namespace

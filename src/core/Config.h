@@ -18,6 +18,7 @@ namespace stt
         // [TilePool]
         std::uint32_t poolBudgetMB = 0; // 0 = auto-size from dedicated VRAM
         std::uint32_t chunkSizeMB = 64;
+        bool enableCompaction = true;
 
         // [Streaming]
         std::uint32_t minStreamDimension = 1024;
