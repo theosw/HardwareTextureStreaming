@@ -18,7 +18,11 @@ namespace stt
             0x6d8b4c93, 0x4a72, 0x4f55, { 0x9b, 0x3c, 0x17, 0xc2, 0xe4, 0x5f, 0x89, 0xa1 }
         };
 
-        constexpr std::uint64_t kTileReclaimFenceFrames = 3;
+        // Keep freed/relocated tiles fenced for at least 8 frames AND until a hardware
+        // D3D11_QUERY_EVENT confirms GPU retirement (safely exceeding DLSS-G's
+        // SetMaximumFrameLatency=4 + generated frames and Alt-Tab stalls).
+        constexpr std::uint64_t kTileReclaimFenceFrames = 8;
+        constexpr std::uint64_t kTrimShrinkCooldownFrames = 30;
 
         class DestroySentinel final : public IUnknown
         {
@@ -102,6 +106,7 @@ namespace stt
     {
         Shutdown();
         m_shutdown.store(false, std::memory_order_release);
+        m_deviceRemoved.store(false, std::memory_order_release);
         m_lifetimeHub = std::make_shared<LifetimeHub>();
         m_config = config;
         m_reader = std::move(reader);
@@ -212,6 +217,11 @@ namespace stt
                 m_completedReads.clear();
             }
 
+            m_gpuFences.clear();
+            m_freeGpuQueries.clear();
+            m_gpuCompletedFrame = 0;
+            m_lastFencedFrame = 0;
+            m_lastTrimFrame = 0;
             m_compactScratchBuffer.Reset();
             m_compactScratchTiles = 0;
             m_tilePool.Reset();
@@ -233,7 +243,7 @@ namespace stt
 
     bool TiledTextureManager::IsCandidateDesc(const D3D11_TEXTURE2D_DESC& desc) const noexcept
     {
-        if (!m_supported || !m_config.enabled) {
+        if (!m_supported || !m_config.enabled || m_deviceRemoved.load(std::memory_order_acquire)) {
             return false;
         }
         if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.MipLevels <= 1) {
@@ -1354,14 +1364,81 @@ namespace stt
         return true;
     }
 
+    void TiledTextureManager::PollGpuFences()
+    {
+        if (!m_context2) {
+            return;
+        }
+        while (!m_gpuFences.empty()) {
+            auto& front = m_gpuFences.front();
+            BOOL done = FALSE;
+            // GetData is always non-blocking (returns S_FALSE if GPU hasn't retired the query yet).
+            // Allow D3D11 to submit an otherwise-empty command buffer once the query is at least 1 frame old
+            // (NVIDIA's D3D11 driver can defer empty-cmdbuf query retirement under DONOTFLUSH).
+            const UINT flags = (m_frameIndex > front.frameIndex) ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            const HRESULT hr = m_context2->GetData(
+                front.query.Get(),
+                &done,
+                sizeof(done),
+                flags);
+            if (hr == S_OK && done) {
+                m_gpuCompletedFrame = std::max(m_gpuCompletedFrame, front.frameIndex);
+                if (m_freeGpuQueries.size() < 32u) {
+                    m_freeGpuQueries.push_back(std::move(front.query));
+                }
+                m_gpuFences.pop_front();
+                continue;
+            }
+            if (FAILED(hr)) {
+                // Device removed or query error; drop broken query without advancing completion.
+                m_gpuFences.pop_front();
+                continue;
+            }
+            break; // S_FALSE: GPU has not retired this frame yet
+        }
+    }
+
+    void TiledTextureManager::IssueGpuFenceIfNeeded()
+    {
+        if (!m_device2 || !m_context2 || m_lastFencedFrame >= m_frameIndex) {
+            return;
+        }
+        if (m_tilePool.GetStats().pendingFreeTiles == 0) {
+            return;
+        }
+        if (m_gpuFences.size() >= 32u) {
+            return;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Query> query;
+        if (!m_freeGpuQueries.empty()) {
+            query = std::move(m_freeGpuQueries.back());
+            m_freeGpuQueries.pop_back();
+        } else {
+            D3D11_QUERY_DESC qd{};
+            qd.Query = D3D11_QUERY_EVENT;
+            if (FAILED(m_device2->CreateQuery(&qd, &query)) || !query) {
+                return;
+            }
+        }
+        m_context2->End(query.Get());
+        m_gpuFences.push_back(GpuFrameFence{ m_frameIndex, std::move(query) });
+        m_lastFencedFrame = m_frameIndex;
+    }
+
     void TiledTextureManager::CompactTilePool()
     {
         if (!m_allowExistingTextureOps.load(std::memory_order_acquire)) {
             return;
         }
 
-        // Always trim any completely free trailing chunks first (O(1) check when nothing to trim).
-        m_tilePool.TrimIdleChunks(1);
+        // Trim completely free trailing chunks only when no deferred frees are still pending
+        // and outside the shrink cooldown window so ResizeTilePool never churns WDDM VRAM.
+        if (m_tilePool.GetStats().pendingFreeTiles == 0 &&
+            (m_lastTrimFrame == 0 || m_frameIndex >= m_lastTrimFrame + kTrimShrinkCooldownFrames)) {
+            if (m_tilePool.TrimIdleChunks(1) > 0) {
+                m_lastTrimFrame = m_frameIndex;
+            }
+        }
 
         std::uint32_t targetEndTile = 0;
         if (!m_tilePool.ShouldCompact(targetEndTile)) {
@@ -1533,17 +1610,35 @@ namespace stt
 
     void TiledTextureManager::TickRenderThread(double deltaSeconds)
     {
-        if (!m_supported) {
+        if (!m_supported || m_deviceRemoved.load(std::memory_order_acquire)) {
             return;
         }
         std::scoped_lock gpuLk(m_gpuMutex);
+        if (!m_device2 || !m_context2) {
+            return;
+        }
+        const HRESULT removedReason = m_device2->GetDeviceRemovedReason();
+        if (FAILED(removedReason)) {
+            if (!m_deviceRemoved.exchange(true, std::memory_order_acq_rel)) {
+                spdlog::error(
+                    "[TiledTextures] D3D11 device removed (reason={:#010x}); pausing all tiled texture GPU operations",
+                    static_cast<std::uint32_t>(removedReason));
+            }
+            return;
+        }
+
         m_renderThreadId.store(::GetCurrentThreadId(), std::memory_order_relaxed);
         const double clampedDt = std::clamp(deltaSeconds, 0.0, 0.25);
         ++m_frameIndex;
         m_elapsedSeconds += clampedDt;
 
+        PollGpuFences();
         ProcessDestroyedEntries();
-        m_tilePool.Reclaim(m_frameIndex);
+        // Only reclaim deferred tiles when BOTH kTileReclaimFenceFrames CPU frames have elapsed
+        // AND the hardware D3D11_QUERY_EVENT issued after the unmap has retired on the GPU.
+        const std::uint64_t safeReclaimFrame =
+            std::min(m_frameIndex, m_gpuCompletedFrame + kTileReclaimFenceFrames);
+        m_tilePool.Reclaim(safeReclaimFrame);
         DrainPendingInits();
 
         // Only touch existing raw ID3D11Texture2D pointers (SetResourceMinLOD, UpdateTileMappings,
@@ -1555,6 +1650,8 @@ namespace stt
             CompactTilePool();
             DispatchReadRequests();
         }
+
+        IssueGpuFenceIfNeeded();
 
         const auto poolStats = m_tilePool.GetStats();
         m_cachedPoolUsedTiles.store(poolStats.liveTiles + poolStats.pendingFreeTiles, std::memory_order_relaxed);

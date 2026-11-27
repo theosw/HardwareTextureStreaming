@@ -118,81 +118,155 @@ namespace stt::skse
             }
         }
 
-        // SEH-protected POD helper to resolve RE::Archive* from ArchiveStream::source and
-        // copy RE::BSFile::fileName (offset 0x64, max 260 bytes).
-        // Returns matchCase: 1 = direct RE::Archive*, 2 = interior RE::BSArchive* (-0x190),
-        // 3 = wrapper struct containing RE::Archive* in qwords[0..7], 0 = not found.
-        int TryExtractArchivePathFromSource(
-            const void* source,
-            std::uintptr_t archiveVtbl0,
+        struct ArchiveVtableSet
+        {
+            std::uintptr_t archiveVtbl0 = 0;       // RE::Archive (BSFile base at +0x000)
+            std::uintptr_t archiveVtbl1 = 0;       // RE::Archive (NiRefObject base at +0x180)
+            std::uintptr_t looseStreamVtbl = 0;    // RE::BSResource::LooseFileStream (Stream vtable)
+            std::uintptr_t looseBaseVtbl = 0;      // RE::BSResource::LooseFileStream (AE VTABLE[0])
+        };
+
+        bool CopyArchiveFileName(
+            const std::uint8_t* archiveBase,
             char* outPath,
             std::size_t outPathCap) noexcept
         {
+            static_assert(offsetof(RE::BSFile, fileName) == 0x64);
+            const char* rawName = reinterpret_cast<const char*>(archiveBase + offsetof(RE::BSFile, fileName));
+            std::size_t n = 0;
+            const std::size_t maxCopy = std::min<std::size_t>(260u, outPathCap - 1u);
+            while (n < maxCopy && rawName[n] != '\0') {
+                outPath[n] = rawName[n];
+                ++n;
+            }
+            outPath[n] = '\0';
+            return n > 0u;
+        }
+
+        // Checks whether `ptr` itself points to a RE::Archive (at +0x000, +0x180 NiRefObject,
+        // or +0x190 BSArchive) or a RE::BSResource::LooseFileStream (Stream or LooseFileStreamBase).
+        int MatchSingleArchiveObject(
+            std::uintptr_t addr,
+            const ArchiveVtableSet& vtbls,
+            char* outPath,
+            std::size_t outPathCap,
+            const RE::BSResource::Stream*& outLooseStream) noexcept
+        {
+            if (!IsPlausibleUserPtr(addr)) {
+                return 0;
+            }
+            const auto* ptr = reinterpret_cast<const std::uint8_t*>(addr);
+            std::uintptr_t firstQword = 0;
+            std::memcpy(&firstQword, ptr, sizeof(firstQword));
+
+            // Case 1: direct RE::Archive* (BSFile vtable at +0x000)
+            if (vtbls.archiveVtbl0 != 0u && firstQword == vtbls.archiveVtbl0) {
+                return CopyArchiveFileName(ptr, outPath, outPathCap) ? 1 : 0;
+            }
+
+            // Case 2: RE::Archive* interior NiRefObject base (VTABLE[1] at +0x180)
+            if (vtbls.archiveVtbl1 != 0u && firstQword == vtbls.archiveVtbl1 && addr > 0x180u) {
+                const auto baseAddr = addr - 0x180u;
+                if (IsPlausibleUserPtr(baseAddr)) {
+                    std::uintptr_t baseVtbl = 0;
+                    std::memcpy(&baseVtbl, reinterpret_cast<const void*>(baseAddr), sizeof(baseVtbl));
+                    if (baseVtbl == vtbls.archiveVtbl0) {
+                        return CopyArchiveFileName(reinterpret_cast<const std::uint8_t*>(baseAddr), outPath, outPathCap) ? 2 : 0;
+                    }
+                }
+            }
+
+            // Case 3: RE::Archive* interior BSArchive base ("BSA\0" at +0x190)
+            std::uint32_t magic = 0;
+            std::memcpy(&magic, ptr, sizeof(magic));
+            if (magic == 0x00415342u && vtbls.archiveVtbl0 != 0u && addr > 0x190u) {
+                const auto baseAddr = addr - 0x190u;
+                if (IsPlausibleUserPtr(baseAddr)) {
+                    std::uintptr_t baseVtbl = 0;
+                    std::memcpy(&baseVtbl, reinterpret_cast<const void*>(baseAddr), sizeof(baseVtbl));
+                    if (baseVtbl == vtbls.archiveVtbl0) {
+                        return CopyArchiveFileName(reinterpret_cast<const std::uint8_t*>(baseAddr), outPath, outPathCap) ? 3 : 0;
+                    }
+                }
+            }
+
+            // Case 4: RE::BSResource::LooseFileStream* (Stream subobject directly)
+            if (vtbls.looseStreamVtbl != 0u && firstQword == vtbls.looseStreamVtbl) {
+                outLooseStream = reinterpret_cast<const RE::BSResource::Stream*>(addr);
+                return 4;
+            }
+
+            // Case 5: RE::BSResource::LooseFileStream* via AE LooseFileStreamBase (VTABLE[0]);
+            // locate the Stream subobject vtable within +0x08..+0x38.
+            if (vtbls.looseBaseVtbl != 0u && firstQword == vtbls.looseBaseVtbl && vtbls.looseStreamVtbl != 0u) {
+                for (std::size_t off = 0x08u; off <= 0x38u; off += 0x08u) {
+                    std::uintptr_t subVtbl = 0;
+                    std::memcpy(&subVtbl, ptr + off, sizeof(subVtbl));
+                    if (subVtbl == vtbls.looseStreamVtbl) {
+                        outLooseStream = reinterpret_cast<const RE::BSResource::Stream*>(addr + off);
+                        return 5;
+                    }
+                }
+            }
+
+            return 0;
+        }
+
+        // SEH-protected POD helper to resolve RE::Archive* or LooseFileStream* from ArchiveStream::source.
+        // Live AE 1.6.1170 diagnostics showed ArchiveStream::source is a small struct where qword[1]
+        // (+0x08) holds the underlying archive/stream pointer (whose low 32 bits form DoGetKey()'s high half).
+        int TryExtractArchivePathFromSource(
+            const void* source,
+            const ArchiveVtableSet& vtbls,
+            char* outPath,
+            std::size_t outPathCap,
+            const RE::BSResource::Stream*& outLooseStream) noexcept
+        {
+            outLooseStream = nullptr;
             if (!source || !outPath || outPathCap == 0u) {
                 return 0;
             }
             outPath[0] = '\0';
 
             __try {
-                const std::uint8_t* archiveBase = nullptr;
-                int matchCase = 0;
+                // Direct check on source itself.
+                if (const int c = MatchSingleArchiveObject(
+                        reinterpret_cast<std::uintptr_t>(source), vtbls, outPath, outPathCap, outLooseStream);
+                    c > 0) {
+                    return c;
+                }
 
-                std::uintptr_t firstQword = 0;
-                std::memcpy(&firstQword, source, sizeof(firstQword));
-
-                if (archiveVtbl0 != 0u && firstQword == archiveVtbl0) {
-                    archiveBase = static_cast<const std::uint8_t*>(source);
-                    matchCase = 1;
-                } else {
-                    std::uint32_t magic = 0;
-                    std::memcpy(&magic, source, sizeof(magic));
-                    if (magic == 0x00415342u && archiveVtbl0 != 0u) { // "BSA\0" -> interior BSArchive* at +0x190
-                        const auto candAddr = reinterpret_cast<std::uintptr_t>(source) - 0x190u;
-                        if (IsPlausibleUserPtr(candAddr)) {
-                            std::uintptr_t candVtbl = 0;
-                            std::memcpy(&candVtbl, reinterpret_cast<const void*>(candAddr), sizeof(candVtbl));
-                            if (candVtbl == archiveVtbl0) {
-                                archiveBase = reinterpret_cast<const std::uint8_t*>(candAddr);
-                                matchCase = 2;
-                            }
-                        }
+                // Scan qwords[0..7] of source (prioritizing qword[1] where the live archive handle resides).
+                const auto* qwords = static_cast<const std::uintptr_t*>(source);
+                constexpr std::array<std::size_t, 8> kOrder{ 1u, 0u, 2u, 3u, 4u, 5u, 6u, 7u };
+                for (const std::size_t idx : kOrder) {
+                    const std::uintptr_t cand = qwords[idx];
+                    if (!IsPlausibleUserPtr(cand)) {
+                        continue;
                     }
-
-                    if (!archiveBase && archiveVtbl0 != 0u) {
-                        const auto* qwords = static_cast<const std::uintptr_t*>(source);
-                        for (std::size_t i = 0; i < 8u; ++i) {
-                            const std::uintptr_t cand = qwords[i];
-                            if (!IsPlausibleUserPtr(cand)) {
-                                continue;
-                            }
-                            std::uintptr_t candVtbl = 0;
-                            std::memcpy(&candVtbl, reinterpret_cast<const void*>(cand), sizeof(candVtbl));
-                            if (candVtbl == archiveVtbl0) {
-                                archiveBase = reinterpret_cast<const std::uint8_t*>(cand);
-                                matchCase = 3;
-                                break;
-                            }
-                        }
+                    if (const int c = MatchSingleArchiveObject(cand, vtbls, outPath, outPathCap, outLooseStream); c > 0) {
+                        return 10 + c;
                     }
                 }
 
-                if (!archiveBase) {
-                    return 0;
+                // One more level of indirection through source[1] (in case source[1] wraps Archive*/Stream*).
+                const std::uintptr_t s1 = qwords[1];
+                if (IsPlausibleUserPtr(s1)) {
+                    const auto* s1q = reinterpret_cast<const std::uintptr_t*>(s1);
+                    for (std::size_t i = 0; i < 8u; ++i) {
+                        const std::uintptr_t cand = s1q[i];
+                        if (!IsPlausibleUserPtr(cand)) {
+                            continue;
+                        }
+                        if (const int c = MatchSingleArchiveObject(cand, vtbls, outPath, outPathCap, outLooseStream); c > 0) {
+                            return 20 + c;
+                        }
+                    }
                 }
-
-                // RE::Archive inherits RE::BSFile at offset 0x000; BSFile::fileName is at offset 0x64 (260 bytes).
-                static_assert(offsetof(RE::BSFile, fileName) == 0x64);
-                const char* rawName = reinterpret_cast<const char*>(archiveBase + offsetof(RE::BSFile, fileName));
-                std::size_t n = 0;
-                const std::size_t maxCopy = std::min<std::size_t>(260u, outPathCap - 1u);
-                while (n < maxCopy && rawName[n] != '\0') {
-                    outPath[n] = rawName[n];
-                    ++n;
-                }
-                outPath[n] = '\0';
-                return (n > 0u) ? matchCase : 0;
+                return 0;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 outPath[0] = '\0';
+                outLooseStream = nullptr;
                 return 0;
             }
         }
@@ -208,6 +282,40 @@ namespace stt::skse
                 std::memcpy(out.data(), ptr, sizeof(out));
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 out.fill(0u);
+            }
+        }
+
+        // Scans a small region for a printable ".bsa" substring for one-time layout diagnostics.
+        void TryScanBsaAsciiHint(const void* ptr, char* outHint, std::size_t outCap) noexcept
+        {
+            if (!outHint || outCap == 0u) {
+                return;
+            }
+            outHint[0] = '\0';
+            if (!ptr || !IsPlausibleUserPtr(reinterpret_cast<std::uintptr_t>(ptr))) {
+                return;
+            }
+            __try {
+                const auto* bytes = static_cast<const char*>(ptr);
+                for (std::size_t i = 0; i + 4u < 0x180u; ++i) {
+                    if (bytes[i] == '.' &&
+                        std::tolower(static_cast<unsigned char>(bytes[i + 1])) == 'b' &&
+                        std::tolower(static_cast<unsigned char>(bytes[i + 2])) == 's' &&
+                        std::tolower(static_cast<unsigned char>(bytes[i + 3])) == 'a') {
+                        std::size_t start = i;
+                        while (start > 0u && (i - start) < 120u &&
+                               static_cast<unsigned char>(bytes[start - 1]) >= 0x20u &&
+                               static_cast<unsigned char>(bytes[start - 1]) < 0x7Fu) {
+                            --start;
+                        }
+                        const std::size_t len = std::min<std::size_t>((i + 4u) - start, outCap - 1u);
+                        std::memcpy(outHint, bytes + start, len);
+                        outHint[len] = '\0';
+                        return;
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                outHint[0] = '\0';
             }
         }
 
@@ -234,13 +342,37 @@ namespace stt::skse
             }
 
             if (!cacheHit) {
-                static const std::uintptr_t s_archiveVtbl0 = RE::Archive::VTABLE[0].address();
+                static const ArchiveVtableSet s_vtbls = []() {
+                    ArchiveVtableSet v{};
+                    v.archiveVtbl0 = RE::Archive::VTABLE[0].address();
+                    v.archiveVtbl1 = RE::Archive::VTABLE[1].address();
+                    v.looseStreamVtbl = REL::Module::IsAE()
+                        ? RE::BSResource::LooseFileStream::VTABLE[1].address()
+                        : RE::BSResource::LooseFileStream::VTABLE[0].address();
+                    v.looseBaseVtbl = REL::Module::IsAE()
+                        ? RE::BSResource::LooseFileStream::VTABLE[0].address()
+                        : 0u;
+                    return v;
+                }();
+
                 char pathBuf[261]{};
-                const int matchCase = TryExtractArchivePathFromSource(source, s_archiveVtbl0, pathBuf, sizeof(pathBuf));
+                const RE::BSResource::Stream* looseBsaStream = nullptr;
+                const int matchCase = TryExtractArchivePathFromSource(
+                    source, s_vtbls, pathBuf, sizeof(pathBuf), looseBsaStream);
 
                 CachedBsaEntry entry{};
-                if (matchCase > 0 && pathBuf[0] != '\0') {
-                    entry.bsaPath = pathBuf;
+                if (matchCase > 0) {
+                    if (looseBsaStream) {
+                        RE::BSFixedString bsaName;
+                        if (looseBsaStream->DoGetName(bsaName) && !bsaName.empty()) {
+                            entry.bsaPath.assign(bsaName.c_str(), bsaName.size());
+                        }
+                    } else if (pathBuf[0] != '\0') {
+                        entry.bsaPath = pathBuf;
+                    }
+                }
+
+                if (!entry.bsaPath.empty()) {
                     const auto t0 = std::chrono::steady_clock::now();
                     auto parsed = std::make_shared<BsaOffsetIndex>();
                     if (BsaOffsetIndex::ParseFromFile(entry.bsaPath, *parsed)) {
@@ -270,18 +402,27 @@ namespace stt::skse
                 } else if (g_loggedBsaLayoutDiag.load(std::memory_order_relaxed) < 2u) {
                     const auto idx = g_loggedBsaLayoutDiag.fetch_add(1, std::memory_order_relaxed);
                     if (idx < 2u) {
-                        std::array<std::uint64_t, 8> sq{}, srcq{};
-                        TryReadDiagQwords(self, sq);
+                        std::array<std::uint64_t, 8> srcq{}, s1q{};
                         TryReadDiagQwords(source, srcq);
+                        const void* s1Ptr = IsPlausibleUserPtr(srcq[1])
+                            ? reinterpret_cast<const void*>(srcq[1])
+                            : nullptr;
+                        TryReadDiagQwords(s1Ptr, s1q);
+                        char hint[160]{};
+                        TryScanBsaAsciiHint(s1Ptr, hint, sizeof(hint));
                         logger::warn(
-                            "[BSResourceHooks] Unrecognized {} source={:p} startOffset={} key={:#x} archiveVtbl0={:#x} | stream=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] source=[{:#x},{:#x},{:#x},{:#x}]",
+                            "[BSResourceHooks] Unrecognized {} source={:p} s1={:p} startOffset={} key={:#x} | vtbls(arch0={:#x},arch1={:#x},looseS={:#x},looseB={:#x}) | s1=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] hint='{}'",
                             sourceKind,
                             source,
+                            s1Ptr,
                             startOffset,
                             self->DoGetKey(),
-                            s_archiveVtbl0,
-                            sq[0], sq[1], sq[2], sq[3], sq[4], sq[5],
-                            srcq[0], srcq[1], srcq[2], srcq[3]);
+                            s_vtbls.archiveVtbl0,
+                            s_vtbls.archiveVtbl1,
+                            s_vtbls.looseStreamVtbl,
+                            s_vtbls.looseBaseVtbl,
+                            s1q[0], s1q[1], s1q[2], s1q[3], s1q[4], s1q[5], s1q[6], s1q[7],
+                            hint);
                     }
                 }
 

@@ -299,14 +299,20 @@ TEST_CASE("D3D11.2 TiledTextureManager end-to-end GPU streaming, smooth MinLOD f
     // After 3 fence frames, evicted tiles return to the pool.
     REQUIRE(manager.GetTelemetry().pool.liveTiles == tilesAtStart);
 
-    // 4. Destroy texture -> verify DestroySentinel reclaims 100% of tiles after fence frames!
+    // 4. Destroy texture -> verify DestroySentinel reclaims 100% of tiles after GPU-fenced frames!
     srv.Reset();
     tiledTex.Reset();
     // D3D11 defers final destruction (and private-data release) until queued work referencing it is flushed.
     context->ClearState();
     context->Flush();
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 60; ++i) {
         manager.TickRenderThread(0.016);
+        context->Flush();
+        const auto cur = manager.GetTelemetry();
+        if (cur.trackedTextures == 0 && cur.pool.pendingFreeTiles == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto finalStats = manager.GetTelemetry();
     REQUIRE(finalStats.trackedTextures == 0);
@@ -645,8 +651,14 @@ TEST_CASE("Deferred GPU init pre-reserves tile budget and suppresses worker I/O 
         manager.TickRenderThread(0.016);
         context->ClearState();
         context->Flush();
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 60; ++i) {
             manager.TickRenderThread(0.016);
+            context->Flush();
+            const auto cur = manager.GetTelemetry();
+            if (cur.trackedTextures == 0 && cur.pool.pendingFreeTiles == 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         const auto s = manager.GetTelemetry();
         REQUIRE(s.trackedTextures == 0);
@@ -804,9 +816,12 @@ void main(uint3 id : SV_DispatchThreadID)
         ComPtr<ID3D11Texture2D> survivor = std::move(textures.back());
         textures.clear();
 
-        // Advance ticks so destroyed tiles reclaim, compactor relocates survivor, and TrimIdleChunks shrinks the pool!
-        for (int i = 0; i < 16; ++i) {
+        // Advance ticks (flushing so GPU D3D11_QUERY_EVENT fences retire) so destroyed tiles reclaim,
+        // compactor relocates survivor, and TrimIdleChunks shrinks the pool!
+        for (int i = 0; i < 40; ++i) {
             manager.TickRenderThread(0.016);
+            context->Flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
         const auto afterStats = manager.GetTelemetry();

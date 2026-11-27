@@ -278,6 +278,15 @@ namespace stt
         bool RelocatePackedTail(TiledTextureEntry& entry, std::uint32_t targetEndTile);
         void CompactTilePool();
 
+        struct GpuFrameFence
+        {
+            std::uint64_t frameIndex = 0;
+            Microsoft::WRL::ComPtr<ID3D11Query> query;
+        };
+
+        void PollGpuFences();
+        void IssueGpuFenceIfNeeded();
+
         void ProcessDestroyedEntries();
         void DrainPendingInits();
         void ApplyCompletedReads();
@@ -295,6 +304,7 @@ namespace stt
         TilePool m_tilePool;
 
         bool m_supported = false;
+        std::atomic<bool> m_deviceRemoved{ false };
         D3D11_TILED_RESOURCES_TIER m_tiledTier = D3D11_TILED_RESOURCES_NOT_SUPPORTED;
         std::atomic<bool> m_streamingEnabled{ true };
         std::atomic<bool> m_deferAllGpuInits{ false };
@@ -328,6 +338,11 @@ namespace stt
         std::deque<CompletedRead> m_completedReads;
 
         std::uint64_t m_frameIndex = 0;
+        std::uint64_t m_gpuCompletedFrame = 0;
+        std::uint64_t m_lastFencedFrame = 0;
+        std::uint64_t m_lastTrimFrame = 0;
+        std::deque<GpuFrameFence> m_gpuFences;
+        std::vector<Microsoft::WRL::ComPtr<ID3D11Query>> m_freeGpuQueries;
         double m_elapsedSeconds = 0.0;
         Microsoft::WRL::ComPtr<ID3D11Buffer> m_compactScratchBuffer;
         std::uint32_t m_compactScratchTiles = 0;

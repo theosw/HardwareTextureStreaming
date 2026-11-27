@@ -33,7 +33,16 @@ namespace stt::skse
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
         std::atomic<bool> g_scannerResetRequested{ false };
         double g_postLoadSettleRemainingSec = 2.0;
+        double g_focusSettleRemainingSec = 0.0;
         bool g_wasScanningAllowed = false;
+        bool g_wasForeground = true;
+
+        bool IsSkyrimForeground() noexcept
+        {
+            const HWND fg = ::GetForegroundWindow();
+            DWORD fgPid = 0;
+            return fg && ::GetWindowThreadProcessId(fg, &fgPid) != 0 && fgPid == ::GetCurrentProcessId();
+        }
 
         using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
             IDXGIAdapter*,
@@ -189,9 +198,7 @@ namespace stt::skse
         {
             // Only listen to hotkeys while Skyrim is the focused foreground window so single-press keys
             // (F8/F10/PageUp/PageDown) never fire while alt-tabbed into other apps.
-            const HWND fg = ::GetForegroundWindow();
-            DWORD fgPid = 0;
-            if (!fg || ::GetWindowThreadProcessId(fg, &fgPid) == 0 || fgPid != ::GetCurrentProcessId()) {
+            if (!IsSkyrimForeground()) {
                 g_prevStatusKeyDown = false;
                 g_prevToggleKeyDown = false;
                 g_prevFadeTestKeyDown = false;
@@ -365,17 +372,19 @@ namespace stt::skse
             }
 
             const auto now = std::chrono::steady_clock::now();
-            double dtSec = 1.0 / 60.0;
+            double rawDtSec = 1.0 / 60.0;
             if (g_lastFrameTime.time_since_epoch().count() != 0) {
-                dtSec = std::clamp(std::chrono::duration<double>(now - g_lastFrameTime).count(), 0.0, 0.25);
+                rawDtSec = std::chrono::duration<double>(now - g_lastFrameTime).count();
             }
+            const double dtSec = std::clamp(rawDtSec, 0.0, 0.25);
             g_lastFrameTime = now;
 
             const bool onMainThread = (g_mainThreadId != 0 && tid == g_mainThreadId);
 
             // SceneScanner, BSResource workers, and existing-texture streaming ops (SetResourceMinLOD,
-            // evictions, promotions) ONLY run on Skyrim's Main Thread after loading/menu transitions have
-            // settled—never on the loading screen thread while Main Thread is unloading cells.
+            // evictions, promotions, tile-pool compaction/ResizeTilePool) ONLY run on Skyrim's Main Thread
+            // after loading/menu AND Alt-Tab focus transitions have settled—giving WDDM/DWM/Streamline/DLSS-G
+            // a completely quiet D3D11 context during fullscreen/iFlip transitions.
             if (!onMainThread) {
                 g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
@@ -387,8 +396,26 @@ namespace stt::skse
                     g_scanner.Reset();
                 }
 
+                const bool isForeground = IsSkyrimForeground();
+                if (!isForeground) {
+                    if (g_wasForeground) {
+                        logger::info("[D3D11Hooks] Window lost focus; pausing streaming/compaction until foreground settles");
+                        g_wasForeground = false;
+                    }
+                    g_focusSettleRemainingSec = 3.0;
+                } else {
+                    if (!g_wasForeground) {
+                        logger::info("[D3D11Hooks] Window regained focus; holding streaming/compaction quiet for 3.0s");
+                        g_wasForeground = true;
+                        g_focusSettleRemainingSec = 3.0;
+                    } else if (rawDtSec > 0.5 && g_wasScanningAllowed) {
+                        logger::info("[D3D11Hooks] Detected {:.2f}s frame stall; holding streaming/compaction quiet for 3.0s", rawDtSec);
+                        g_focusSettleRemainingSec = 3.0;
+                    }
+                }
+
                 const bool inTransition = IsLoadingOrMenuTransition();
-                if (g_config.compatibilityProbeOnly || inTransition) {
+                if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
                     if (inTransition) {
@@ -398,21 +425,23 @@ namespace stt::skse
                             g_wasScanningAllowed = false;
                         }
                     }
+                } else if (g_postLoadSettleRemainingSec > 0.0) {
+                    g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
+                    g_manager.SetAllowExistingTextureOps(false);
+                    g_manager.SetIoPaused(true);
+                } else if (g_focusSettleRemainingSec > 0.0) {
+                    g_focusSettleRemainingSec = std::max(0.0, g_focusSettleRemainingSec - dtSec);
+                    g_manager.SetAllowExistingTextureOps(false);
+                    g_manager.SetIoPaused(true);
                 } else {
-                    if (g_postLoadSettleRemainingSec > 0.0) {
-                        g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
-                        g_manager.SetAllowExistingTextureOps(false);
-                        g_manager.SetIoPaused(true);
-                    } else {
-                        if (!g_wasScanningAllowed) {
-                            logger::info("[D3D11Hooks] Gameplay settled on main thread {}; enabling scene scanner and async I/O", tid);
-                            g_wasScanningAllowed = true;
-                        }
-                        g_manager.SetAllowExistingTextureOps(true);
-                        g_manager.SetIoPaused(false);
-                        PollDebugHotkeys();
-                        g_scanner.Step(g_manager);
+                    if (!g_wasScanningAllowed) {
+                        logger::info("[D3D11Hooks] Gameplay settled on main thread {}; enabling scene scanner and async I/O", tid);
+                        g_wasScanningAllowed = true;
                     }
+                    g_manager.SetAllowExistingTextureOps(true);
+                    g_manager.SetIoPaused(false);
+                    PollDebugHotkeys();
+                    g_scanner.Step(g_manager);
                 }
             }
 
