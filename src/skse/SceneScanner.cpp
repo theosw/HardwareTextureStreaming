@@ -14,12 +14,18 @@ namespace stt::skse
         constexpr std::size_t kMaxTexelFactorCacheEntries = 8192;
         constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 
-        bool IsDescendantOf(RE::NiAVObject* obj, RE::NiAVObject* ancestor) noexcept
+        bool IsReachableFrom(RE::NiAVObject* obj, RE::NiAVObject* ancestor) noexcept
         {
+            if (!obj || !ancestor) {
+                return false;
+            }
             std::uint32_t depth = 0;
             for (RE::NiAVObject* cur = obj; cur && depth < 64u; cur = cur->parent, ++depth) {
                 if (cur == ancestor) {
                     return true;
+                }
+                if (cur != obj && cur->GetAppCulled()) {
+                    return false;
                 }
             }
             return false;
@@ -135,6 +141,8 @@ namespace stt::skse
         m_passGeoms = 0;
         m_passZeroBounds = 0;
         m_passInstancedGeoms = 0;
+        m_passPortalRoots = 0;
+        m_passInteriorRefs = 0;
         m_passSkinnedGeoms = 0;
         m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
@@ -226,6 +234,8 @@ namespace stt::skse
         m_passGeoms = 0;
         m_passZeroBounds = 0;
         m_passInstancedGeoms = 0;
+        m_passPortalRoots = 0;
+        m_passInteriorRefs = 0;
         m_passSkinnedGeoms = 0;
         m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
@@ -235,14 +245,106 @@ namespace stt::skse
         if (worldRoot) {
             m_stack.emplace_back(worldRoot);
         }
-        // Safety net for interiors: if the active interior cell's 3D root isn't attached beneath worldRoot, scan it too.
-        if (auto* tes = RE::TES::GetSingleton(); tes && tes->interiorCell) {
-            if (auto* loaded = tes->interiorCell->GetRuntimeData().loadedData; loaded && loaded->cell3D) {
-                if (!worldRoot || !IsDescendantOf(loaded->cell3D.get(), worldRoot)) {
-                    m_stack.emplace_back(loaded->cell3D.get());
+
+        // Helper to push interior roombound/portal roots without duplicating anything already pushed.
+        std::vector<RE::NiAVObject*> addedExtraRoots;
+        auto pushExtraRoot = [&](RE::NiAVObject* root) {
+            if (!root) {
+                return;
+            }
+            for (auto* existing : addedExtraRoots) {
+                if (existing == root) {
+                    return;
+                }
+            }
+            addedExtraRoots.push_back(root);
+            ++m_passPortalRoots;
+            // Some BSPortalGraph rooms/shared nodes may have kHidden set on the room container while
+            // Skyrim's ShadowSceneNode::OnVisible traverses them directly; expand their children if so.
+            if (root->GetAppCulled()) {
+                if (auto* node = root->AsNode()) {
+                    const auto& children = node->GetChildren();
+                    for (std::uint16_t i = 0; i < children.size(); ++i) {
+                        if (auto* child = children[i].get()) {
+                            m_stack.emplace_back(child);
+                        }
+                    }
+                }
+                return;
+            }
+            m_stack.emplace_back(root);
+        };
+
+        auto scanPortalGraph = [&](RE::BSPortalGraph* graph) {
+            if (!graph) {
+                return;
+            }
+            for (const auto& room : graph->rooms) {
+                pushExtraRoot(room.get());
+            }
+            for (const auto& alwaysChild : graph->alwaysRenderChildren) {
+                pushExtraRoot(alwaysChild.get());
+            }
+            if (graph->portalSharedNode) {
+                pushExtraRoot(graph->portalSharedNode.get());
+            }
+        };
+
+        // Critical for interiors with Roombounds & Portals (e.g. College of Winterhold / Arcanaeum,
+        // Dragonsreach, dungeons): Skyrim renders rooms via BSPortalGraph::rooms / alwaysRenderChildren /
+        // portalSharedNode and loadedData->multiBoundNode, NOT as normal children of WorldRootNode!
+        if (auto* tes = RE::TES::GetSingleton(); tes && tes->interiorCell && tes->interiorCell->IsAttached()) {
+            if (auto* loaded = tes->interiorCell->GetRuntimeData().loadedData) {
+                if (loaded->cell3D &&
+                    (!worldRoot || !IsReachableFrom(loaded->cell3D.get(), worldRoot) || loaded->cell3D->GetAppCulled())) {
+                    pushExtraRoot(loaded->cell3D.get());
+                }
+                if (loaded->multiBoundNode &&
+                    (!worldRoot || !IsReachableFrom(loaded->multiBoundNode.get(), worldRoot) || loaded->multiBoundNode->GetAppCulled())) {
+                    pushExtraRoot(loaded->multiBoundNode.get());
+                }
+                scanPortalGraph(loaded->portalGraph.get());
+            }
+        }
+        // Also inspect ShadowSceneNode::portalGraph if attached beneath WorldRootNode (covers any cell).
+        if (worldRoot) {
+            const auto& rootChildren = worldRoot->GetChildren();
+            for (std::uint16_t i = 0; i < rootChildren.size(); ++i) {
+                if (auto* child = rootChildren[i].get()) {
+                    if (auto* ssn = netimmerse_cast<RE::ShadowSceneNode*>(child)) {
+                        scanPortalGraph(ssn->GetRuntimeData().portalGraph);
+                    }
                 }
             }
         }
+        // Safety net for interior cells: catch any visible placed reference (doors, walls, bookshelves, clutter)
+        // whose 3D lives under a culled roombound/multibound container or detached cell node not reached above.
+        if (auto* tes = RE::TES::GetSingleton(); tes && tes->interiorCell && tes->interiorCell->IsAttached()) {
+            tes->interiorCell->ForEachReference([&](RE::TESObjectREFR* ref) {
+                if (!ref || ref->IsDeleted() || ref->IsDisabled()) {
+                    return RE::BSContainer::ForEachResult::kContinue;
+                }
+                auto* obj3d = ref->Get3D();
+                if (!obj3d || obj3d->GetAppCulled()) {
+                    return RE::BSContainer::ForEachResult::kContinue;
+                }
+                if (auto* node = obj3d->AsNode(); node && node->GetChildren().empty()) {
+                    return RE::BSContainer::ForEachResult::kContinue;
+                }
+                if (worldRoot && !worldRoot->GetAppCulled() && IsReachableFrom(obj3d, worldRoot)) {
+                    return RE::BSContainer::ForEachResult::kContinue;
+                }
+                for (auto* extra : addedExtraRoots) {
+                    if (IsReachableFrom(obj3d, extra)) {
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    }
+                }
+                m_stack.emplace_back(obj3d);
+                ++m_passInteriorRefs;
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+        }
+
         // Explicitly prioritize active high-process NPCs (carriage drivers, followers, merchants, combatants)
         // near the top of the LIFO stack so nearby NPCs are always scanned early and never missed.
         if (auto* procLists = RE::ProcessLists::GetSingleton()) {
@@ -653,7 +755,7 @@ namespace stt::skse
                 logger::info(
                     "[SceneScanner] Pass #{} diag: pos=({:.0f},{:.0f},{:.0f}) fwd=({:.2f},{:.2f},{:.2f}) ray={} dotCol=({:.2f},{:.2f},{:.2f}) | "
                     "fTop={:.3f} fNear={:.2f} worldFOV={:.1f} -> vFov={:.1f}deg screen={:.0f}x{:.0f} | "
-                    "nodes={} geoms={} instanced={} skinned={} (anchorFix={}) zeroBound={} texelHits={} submits={} | "
+                    "nodes={} geoms={} portalRoots={} interiorRefs={} instanced={} skinned={} (anchorFix={}) zeroBound={} texelHits={} submits={} | "
                     "seen={}/{} (mip0={} mip1={} mip2={} mip3+={} pinned={} unseen={})",
                     m_completedPasses,
                     camera.position.x,
@@ -674,6 +776,8 @@ namespace stt::skse
                     camDiag.screenH,
                     m_passNodes,
                     m_passGeoms,
+                    m_passPortalRoots,
+                    m_passInteriorRefs,
                     m_passInstancedGeoms,
                     m_passSkinnedGeoms,
                     m_passSkinnedAnchorFixes,

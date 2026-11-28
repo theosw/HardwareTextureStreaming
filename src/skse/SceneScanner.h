@@ -67,10 +67,12 @@ namespace stt::skse
         bool m_postResetBurst = true;
         std::uint32_t m_passNodes = 0;
         std::uint32_t m_passGeoms = 0;
-        std::uint32_t m_passZeroBounds = 0;
         std::uint32_t m_passInstancedGeoms = 0;
+        std::uint32_t m_passPortalRoots = 0;
+        std::uint32_t m_passInteriorRefs = 0;
         std::uint32_t m_passSkinnedGeoms = 0;
         std::uint32_t m_passSkinnedAnchorFixes = 0;
+        std::uint32_t m_passZeroBounds = 0;
         std::uint32_t m_passTexelHits = 0;
         std::uint32_t m_passTexSubmits = 0;
     };
