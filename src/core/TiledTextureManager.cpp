@@ -905,21 +905,28 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::EndSceneScanPass()
+    void TiledTextureManager::EndSceneScanPass(ScanPassSummary* outSummary)
     {
         std::scoped_lock lk(m_entriesMutex);
         const bool active = m_streamingEnabled.load(std::memory_order_relaxed) && !m_config.compatibilityProbeOnly;
+        ScanPassSummary summary{};
 
         for (auto& [id, entryPtr] : m_entries) {
             auto& e = *entryPtr;
             if (e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu) {
                 continue;
             }
+            ++summary.totalActive;
 
             if (!active || e.excluded || e.passPinnedFullRes) {
                 e.targetMip = e.minAllowedMip;
                 e.lastNeededHighTime = m_elapsedSeconds;
+                ++summary.pinnedOrExcluded;
+                if (e.seenThisPass) {
+                    ++summary.seenTextures;
+                }
             } else if (e.seenThisPass) {
+                ++summary.seenTextures;
                 const std::uint32_t maxDim = std::max(e.width, e.height);
                 const std::uint32_t desired = ComputeTargetMip(
                     maxDim,
@@ -931,8 +938,13 @@ namespace stt
                 if (desired <= e.mappedTopMip) {
                     e.lastNeededHighTime = m_elapsedSeconds;
                 }
+                if (desired == 0u) ++summary.targetMip0;
+                else if (desired == 1u) ++summary.targetMip1;
+                else if (desired == 2u) ++summary.targetMip2;
+                else ++summary.targetMip3Plus;
             } else {
                 // Not referenced anywhere in the loaded scene graph during this complete pass.
+                ++summary.unseenTextures;
                 e.targetMip = e.alwaysResidentMip;
             }
 
@@ -942,6 +954,10 @@ namespace stt
             e.passMaxRequiredPx = 0.0f;
             // Retain decayed priority slightly so promotions keep ordering between passes.
             e.passMaxPriority *= 0.5f;
+        }
+
+        if (outSummary) {
+            *outSummary = summary;
         }
     }
 

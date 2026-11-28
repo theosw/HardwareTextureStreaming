@@ -252,6 +252,7 @@ namespace stt::skse
                     savedMB,
                     t.trackedTextures);
                 logger::info("[Hotkey] {}", toast);
+                g_scanner.RequestDiagnosticLog();
                 ShowToast(toast);
             }
 
@@ -262,6 +263,7 @@ namespace stt::skse
                     ? std::string("TiledTextures: Streaming ON")
                     : std::string("TiledTextures: Streaming PAUSED (Full-Res)");
                 logger::info("[Hotkey] {}", toast);
+                g_scanner.RequestDiagnosticLog();
                 ShowToast(toast);
             }
 

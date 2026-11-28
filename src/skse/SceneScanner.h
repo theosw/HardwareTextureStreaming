@@ -23,11 +23,27 @@ namespace stt::skse
         // Resets in-progress traversal (e.g. on game load / cell transition).
         void Reset();
 
+        // Requests one detailed diagnostic log line on completion of the next scan pass.
+        void RequestDiagnosticLog() noexcept { m_diagLogPending = true; }
+
         [[nodiscard]] std::uint64_t CompletedPasses() const noexcept { return m_completedPasses; }
         [[nodiscard]] double LastStepMs() const noexcept { return m_lastStepMs; }
 
     private:
-        [[nodiscard]] bool ReadActiveCamera(CameraView& outCamera) const;
+        struct CameraDiagnostics
+        {
+            bool usedCenterRay = false;
+            float frustumTop = 0.0f;
+            float frustumNear = 0.0f;
+            float worldFovDeg = 0.0f;
+            float screenW = 0.0f;
+            float screenH = 0.0f;
+            float dotCol0 = 0.0f;
+            float dotCol1 = 0.0f;
+            float dotCol2 = 0.0f;
+        };
+
+        [[nodiscard]] bool ReadActiveCamera(CameraView& outCamera, CameraDiagnostics* outDiag = nullptr) const;
         void BeginNewPass();
         void ScanInventoryPreviews(TiledTextureManager& manager);
         void ProcessGeometry(
@@ -47,5 +63,11 @@ namespace stt::skse
         std::unordered_map<const void*, float> m_texelFactorCache; // BSGraphics::TriShape* -> localTexelFactor
         std::uint64_t m_completedPasses = 0;
         double m_lastStepMs = 0.0;
+        bool m_diagLogPending = true;
+        std::uint32_t m_passNodes = 0;
+        std::uint32_t m_passGeoms = 0;
+        std::uint32_t m_passZeroBounds = 0;
+        std::uint32_t m_passTexelHits = 0;
+        std::uint32_t m_passTexSubmits = 0;
     };
 }

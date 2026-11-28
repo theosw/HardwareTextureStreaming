@@ -47,6 +47,16 @@ namespace stt
     // Decodes IEEE-754 binary16 (half float) as stored in Skyrim's BSGraphics::TriShape UV attributes.
     [[nodiscard]] float HalfToFloat(std::uint16_t h) noexcept;
 
+    // Resolves vertical FOV in radians robustly regardless of whether NiFrustum::fTop is stored
+    // on the unit plane (tan(vFov/2)) or scaled by fNear (fNear * tan(vFov/2)), cross-checked
+    // against PlayerCamera::worldFOV (horizontal FOV in degrees) and viewport aspect ratio.
+    [[nodiscard]] float ComputeVerticalFovRadians(
+        float frustumTop,
+        float frustumNear,
+        float horizontalFovDeg,
+        float viewportWidthPx,
+        float viewportHeightPx) noexcept;
+
     // Computes 75th-percentile local-space world-units-per-UV-unit (Unreal-style texel factor)
     // by stride-sampling up to maxSamples triangles from raw vertex & index buffers.
     // Supports float3 positions (fullPrecisionPos=true) or half3/half4 positions (fullPrecisionPos=false),

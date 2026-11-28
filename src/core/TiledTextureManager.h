@@ -31,6 +31,18 @@ namespace stt
         const D3D11_SUBRESOURCE_DATA*,
         ID3D11Texture2D**);
 
+    struct ScanPassSummary
+    {
+        std::uint32_t totalActive = 0;
+        std::uint32_t seenTextures = 0;
+        std::uint32_t unseenTextures = 0;
+        std::uint32_t pinnedOrExcluded = 0;
+        std::uint32_t targetMip0 = 0;
+        std::uint32_t targetMip1 = 0;
+        std::uint32_t targetMip2 = 0;
+        std::uint32_t targetMip3Plus = 0;
+    };
+
     struct StreamerTelemetry
     {
         bool tiledResourcesSupported = false;
@@ -112,7 +124,7 @@ namespace stt
             bool pinnedFullRes = false);
 
         // Marks completion of one full scene-scan pass so cold textures can age toward eviction.
-        void EndSceneScanPass();
+        void EndSceneScanPass(ScanPassSummary* outSummary = nullptr);
 
         // Executes render-thread work once per frame (inside BSGraphics::Renderer::Begin or test loop):
         // - probes owner refcounts and processes destroyed textures safely on the render thread

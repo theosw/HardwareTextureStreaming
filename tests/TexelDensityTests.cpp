@@ -110,3 +110,33 @@ TEST_CASE("ComputeTargetMip maps required pixels to mip tiers and respects floor
     // Negative LOD bias streams 1 tier sharper
     REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 1024.0f, -1.0f) == 1);
 }
+
+TEST_CASE("ComputeVerticalFovRadians handles both unit-plane and near-plane-scaled NiFrustum::fTop", "[texel]")
+{
+    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+
+    // 80 deg horizontal FOV at 16:9 -> exact vertical FOV is ~50.53 deg (tan(vFov/2) = 0.47198).
+    const float vFovUnit = stt::ComputeVerticalFovRadians(0.472f, 15.0f, 80.0f, 2560.0f, 1440.0f) * kRadToDeg;
+    REQUIRE(vFovUnit == Catch::Approx(50.53f).margin(0.5f));
+
+    // Near-plane scaled fTop = fNear * tan(vFov/2) = 15 * 0.472 = 7.08 must NOT produce 160 deg FOV!
+    const float vFovScaled = stt::ComputeVerticalFovRadians(7.08f, 15.0f, 80.0f, 2560.0f, 1440.0f) * kRadToDeg;
+    REQUIRE(vFovScaled == Catch::Approx(50.53f).margin(0.5f));
+
+    // Uninitialized frustum falls back cleanly to exact worldFOV / aspect.
+    const float vFovFallback = stt::ComputeVerticalFovRadians(0.0f, 0.0f, 80.0f, 2560.0f, 1440.0f) * kRadToDeg;
+    REQUIRE(vFovFallback == Catch::Approx(50.53f).margin(0.5f));
+
+    // Verify a nearby door/wall (2m behind player) demands Mip 0/1 at 1440p, never 256px.
+    stt::CameraView cam{};
+    cam.position = { 0.0f, 0.0f, 0.0f };
+    cam.forward = { 0.0f, 1.0f, 0.0f };
+    cam.verticalFovRadians = stt::ComputeVerticalFovRadians(7.08f, 15.0f, 80.0f, 2560.0f, 1440.0f);
+    cam.viewportHeightPx = 1440.0f;
+
+    stt::MeshDemandInput nearbyDoor{ { 20.0f, 200.0f, 0.0f }, 90.0f, 1.0f, 128.0f };
+    const auto demand = stt::ComputeDemandEstimate(cam, nearbyDoor, 1.35f);
+    REQUIRE(demand.inFront);
+    const auto targetMip = stt::ComputeTargetMip(4096, 4, 0, demand.requiredPixels, 0.0f);
+    REQUIRE(targetMip <= 1u);
+}

@@ -66,6 +66,52 @@ namespace stt
         return DirectX::PackedVector::XMConvertHalfToFloat(static_cast<DirectX::PackedVector::HALF>(h));
     }
 
+    float ComputeVerticalFovRadians(
+        float frustumTop,
+        float frustumNear,
+        float horizontalFovDeg,
+        float viewportWidthPx,
+        float viewportHeightPx) noexcept
+    {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float aspect = (viewportWidthPx > 0.0f && viewportHeightPx > 0.0f)
+            ? std::clamp(viewportWidthPx / viewportHeightPx, 0.5f, 4.0f)
+            : (16.0f / 9.0f);
+
+        float referenceTanHalfV = 0.5f; // ~53 deg fallback
+        if (std::isfinite(horizontalFovDeg) && horizontalFovDeg >= 20.0f && horizontalFovDeg <= 150.0f) {
+            referenceTanHalfV = std::tan(0.5f * horizontalFovDeg * kDegToRad) / aspect;
+        }
+
+        const float absTop = std::fabs(frustumTop);
+        if (std::isfinite(absTop) && absTop > 1e-4f) {
+            const float candUnit = absTop;
+            const float candScaled = (std::isfinite(frustumNear) && frustumNear > 1e-3f)
+                ? (absTop / frustumNear)
+                : -1.0f;
+
+            const bool unitValid = (candUnit >= 0.12f && candUnit <= 1.8f);
+            const bool scaledValid = (candScaled >= 0.12f && candScaled <= 1.8f);
+
+            float chosen = -1.0f;
+            if (unitValid && scaledValid) {
+                chosen = (std::fabs(candScaled - referenceTanHalfV) < std::fabs(candUnit - referenceTanHalfV))
+                    ? candScaled
+                    : candUnit;
+            } else if (scaledValid) {
+                chosen = candScaled;
+            } else if (unitValid) {
+                chosen = candUnit;
+            }
+
+            if (chosen > 0.0f) {
+                return std::clamp(2.0f * std::atan(chosen), 0.25f, 2.4f);
+            }
+        }
+
+        return std::clamp(2.0f * std::atan(referenceTanHalfV), 0.25f, 2.4f);
+    }
+
     std::optional<float> ComputeMeshTexelFactor(
         const std::uint8_t* rawVertexData,
         std::uint32_t vertexStride,
@@ -128,9 +174,9 @@ namespace stt
             return std::nullopt;
         }
 
-        // 75th percentile ignores degenerate sliver UVs while capturing stretched hero surfaces
-        // (such as wooden posts or wall pillars with large world-per-UV ratios).
-        const std::size_t idx = (factors.size() * 3u) / 4u;
+        // 85th percentile ignores degenerate sliver UVs while capturing hero flat surfaces
+        // (such as wooden doors, posts, or stone wall panels on meshes with dense trim triangles).
+        const std::size_t idx = (factors.size() * 85u) / 100u;
         const std::size_t clampedIdx = std::min(idx, factors.size() - 1u);
         std::nth_element(factors.begin(), factors.begin() + static_cast<std::ptrdiff_t>(clampedIdx), factors.end());
         return factors[clampedIdx];
@@ -178,7 +224,7 @@ namespace stt
 
         const float projectedPx = (effectiveWorldSpan * screenScale) / surfaceDist;
         // Objects behind the camera still retain reduced demand so quick 180-degree turns don't starve nearby props.
-        const float behindWeight = out.inFront ? 1.0f : 0.45f;
+        const float behindWeight = out.inFront ? 1.0f : 0.60f;
         out.requiredPixels = projectedPx * std::max(0.25f, safetyMultiplier) * behindWeight;
 
         // Priority combines projected pixels with view-center weighting and proximity boost.

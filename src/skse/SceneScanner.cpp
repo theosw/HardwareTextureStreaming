@@ -12,22 +12,34 @@ namespace stt::skse
     namespace
     {
         constexpr std::size_t kMaxTexelFactorCacheEntries = 8192;
-        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 
-        void SubmitSourceTexture(
+        bool IsDescendantOf(RE::NiAVObject* obj, RE::NiAVObject* ancestor) noexcept
+        {
+            std::uint32_t depth = 0;
+            for (RE::NiAVObject* cur = obj; cur && depth < 64u; cur = cur->parent, ++depth) {
+                if (cur == ancestor) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool SubmitSourceTexture(
             RE::NiSourceTexture* src,
             const DemandEstimate& demand,
             TiledTextureManager& manager,
             bool pinnedFullRes)
         {
             if (!src || !src->rendererTexture || !src->rendererTexture->texture) {
-                return;
+                return false;
             }
             auto* tex2d = reinterpret_cast<ID3D11Texture2D*>(src->rendererTexture->texture);
             if (!src->name.empty()) {
                 manager.BindTexturePath(tex2d, std::string_view(src->name.c_str(), src->name.size()));
             }
             manager.RecordDemand(tex2d, demand.requiredPixels, demand.priority, pinnedFullRes);
+            return true;
         }
 
         class TextureGatherVisitor final : public RE::BSShaderProperty::ForEachVisitor
@@ -36,16 +48,20 @@ namespace stt::skse
             TextureGatherVisitor(
                 const DemandEstimate& demand,
                 TiledTextureManager& manager,
-                bool pinnedFullRes)
+                bool pinnedFullRes,
+                std::uint32_t& submitCount)
                 : m_demand(demand)
                 , m_manager(manager)
                 , m_pinned(pinnedFullRes)
+                , m_submitCount(submitCount)
             {
             }
 
             std::uint32_t Accept(RE::NiSourceTexture* a_texture) override
             {
-                SubmitSourceTexture(a_texture, m_demand, m_manager, m_pinned);
+                if (SubmitSourceTexture(a_texture, m_demand, m_manager, m_pinned)) {
+                    ++m_submitCount;
+                }
                 return 1;
             }
 
@@ -53,16 +69,77 @@ namespace stt::skse
             const DemandEstimate& m_demand;
             TiledTextureManager& m_manager;
             bool m_pinned;
+            std::uint32_t& m_submitCount;
         };
+
+        void GatherShaderPropertyTextures(
+            RE::BSShaderProperty* shaderProp,
+            const DemandEstimate& demand,
+            TiledTextureManager& manager,
+            bool pinnedFullRes,
+            std::uint32_t& submitCount)
+        {
+            if (!shaderProp) {
+                return;
+            }
+
+            if (auto* mat = shaderProp->material) {
+                const auto type = mat->GetType();
+                if (type == RE::BSShaderMaterial::Type::kLighting) {
+                    auto* lmat = static_cast<RE::BSLightingShaderMaterialBase*>(mat);
+                    RE::NiSourceTexture* textures[16]{};
+                    lmat->GetTextures(textures);
+                    for (auto* tex : textures) {
+                        if (tex && SubmitSourceTexture(tex, demand, manager, pinnedFullRes)) {
+                            ++submitCount;
+                        }
+                    }
+                    // Also submit base lighting slots directly in case a custom/ENB material override omits any.
+                    if (auto* t = lmat->diffuseTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    if (auto* t = lmat->normalTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    if (auto* t = lmat->rimSoftLightingTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    if (auto* t = lmat->specularBackLightingTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    return;
+                }
+                if (type == RE::BSShaderMaterial::Type::kEffect) {
+                    auto* emat = static_cast<RE::BSEffectShaderMaterial*>(mat);
+                    if (SubmitSourceTexture(emat->sourceTexture.get(), demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    if (SubmitSourceTexture(emat->greyscaleTexture.get(), demand, manager, pinnedFullRes)) {
+                        ++submitCount;
+                    }
+                    return;
+                }
+            }
+
+            // Fallback visitor for any other BSShaderProperty subclass.
+            TextureGatherVisitor visitor(demand, manager, pinnedFullRes, submitCount);
+            shaderProp->ForEachTexture(visitor);
+        }
     }
 
     void SceneScanner::Reset()
     {
         m_stack.clear();
         m_texelFactorCache.clear();
+        m_passNodes = 0;
+        m_passGeoms = 0;
+        m_passZeroBounds = 0;
+        m_passTexelHits = 0;
+        m_passTexSubmits = 0;
+        m_diagLogPending = true;
     }
 
-    bool SceneScanner::ReadActiveCamera(CameraView& outCamera) const
+    bool SceneScanner::ReadActiveCamera(CameraView& outCamera, CameraDiagnostics* outDiag) const
     {
         auto* worldCam = RE::Main::WorldRootCamera();
         if (!worldCam) {
@@ -71,41 +148,93 @@ namespace stt::skse
         const auto& pos = worldCam->world.translate;
         outCamera.position = { pos.x, pos.y, pos.z };
 
-        // In Skyrim's NiCamera world transform, column 0 (entry[0][0], entry[1][0], entry[2][0]) is camera forward.
-        const auto& rot = worldCam->world.rotate;
-        float fx = rot.entry[0][0];
-        float fy = rot.entry[1][0];
-        float fz = rot.entry[2][0];
-        const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
-        if (len > 1e-4f) {
-            outCamera.forward = { fx / len, fy / len, fz / len };
-        } else {
-            outCamera.forward = { 0.0f, 1.0f, 0.0f };
-        }
-
-        // Compute vertical FOV from NiFrustum (top - bottom) when available, else PlayerCamera::worldFOV.
-        const auto& rd2 = worldCam->GetRuntimeData2();
-        const float frustumTop = std::fabs(rd2.viewFrustum.fTop);
-        if (frustumTop > 0.05f && frustumTop < 10.0f) {
-            outCamera.verticalFovRadians = 2.0f * std::atan(frustumTop);
-        } else if (auto* playerCam = RE::PlayerCamera::GetSingleton()) {
-            const float hFovDeg = std::clamp(playerCam->GetRuntimeData2().worldFOV, 30.0f, 130.0f);
-            outCamera.verticalFovRadians = hFovDeg * kDegToRad * 0.65f;
-        } else {
-            outCamera.verticalFovRadians = 65.0f * kDegToRad;
-        }
-
         const auto screenSize = RE::BSGraphics::Renderer::GetScreenSize();
-        outCamera.viewportHeightPx = screenSize.height > 0 ? static_cast<float>(screenSize.height) : 1080.0f;
+        const float screenW = screenSize.width > 0 ? static_cast<float>(screenSize.width) : 1920.0f;
+        const float screenH = screenSize.height > 0 ? static_cast<float>(screenSize.height) : 1080.0f;
+        outCamera.viewportHeightPx = screenH;
+
+        // Primary forward axis: ask Skyrim's NiCamera directly for the world-space center-screen ray
+        // so we never rely on hard-coded NiMatrix3 column conventions across camera setups.
+        bool usedCenterRay = false;
+        RE::NiPoint3 rayOrigin{};
+        RE::NiPoint3 rayDir{};
+        if (worldCam->WindowPointToRay(
+                static_cast<std::int32_t>(screenW * 0.5f),
+                static_cast<std::int32_t>(screenH * 0.5f),
+                rayOrigin,
+                rayDir,
+                screenW,
+                screenH)) {
+            const float rayLen = std::sqrt(rayDir.x * rayDir.x + rayDir.y * rayDir.y + rayDir.z * rayDir.z);
+            if (std::isfinite(rayLen) && rayLen > 1e-4f) {
+                outCamera.forward = { rayDir.x / rayLen, rayDir.y / rayLen, rayDir.z / rayLen };
+                usedCenterRay = true;
+            }
+        }
+
+        const auto& rot = worldCam->world.rotate;
+        if (!usedCenterRay) {
+            float fx = rot.entry[0][0];
+            float fy = rot.entry[1][0];
+            float fz = rot.entry[2][0];
+            const float len = std::sqrt(fx * fx + fy * fy + fz * fz);
+            if (len > 1e-4f) {
+                outCamera.forward = { fx / len, fy / len, fz / len };
+            } else {
+                outCamera.forward = { 0.0f, 1.0f, 0.0f };
+            }
+        }
+
+        // Resolve vertical FOV robustly whether NiFrustum::fTop is unit-plane tan(vFov/2) or near-plane scaled.
+        const auto& rd2 = worldCam->GetRuntimeData2();
+        float worldFovDeg = 80.0f;
+        if (auto* playerCam = RE::PlayerCamera::GetSingleton()) {
+            const float rawFov = playerCam->GetRuntimeData2().worldFOV;
+            if (std::isfinite(rawFov) && rawFov >= 20.0f && rawFov <= 150.0f) {
+                worldFovDeg = rawFov;
+            }
+        }
+        outCamera.verticalFovRadians = ComputeVerticalFovRadians(
+            rd2.viewFrustum.fTop,
+            rd2.viewFrustum.fNear,
+            worldFovDeg,
+            screenW,
+            screenH);
+
+        if (outDiag) {
+            outDiag->usedCenterRay = usedCenterRay;
+            outDiag->frustumTop = rd2.viewFrustum.fTop;
+            outDiag->frustumNear = rd2.viewFrustum.fNear;
+            outDiag->worldFovDeg = worldFovDeg;
+            outDiag->screenW = screenW;
+            outDiag->screenH = screenH;
+            outDiag->dotCol0 = outCamera.forward.x * rot.entry[0][0] + outCamera.forward.y * rot.entry[1][0] + outCamera.forward.z * rot.entry[2][0];
+            outDiag->dotCol1 = outCamera.forward.x * rot.entry[0][1] + outCamera.forward.y * rot.entry[1][1] + outCamera.forward.z * rot.entry[2][1];
+            outDiag->dotCol2 = outCamera.forward.x * rot.entry[0][2] + outCamera.forward.y * rot.entry[1][2] + outCamera.forward.z * rot.entry[2][2];
+        }
         return true;
     }
 
     void SceneScanner::BeginNewPass()
     {
         m_stack.clear();
+        m_passNodes = 0;
+        m_passGeoms = 0;
+        m_passZeroBounds = 0;
+        m_passTexelHits = 0;
+        m_passTexSubmits = 0;
 
-        if (auto* worldRoot = RE::Main::WorldRootNode()) {
+        auto* worldRoot = RE::Main::WorldRootNode();
+        if (worldRoot) {
             m_stack.emplace_back(worldRoot);
+        }
+        // Safety net for interiors: if the active interior cell's 3D root isn't attached beneath worldRoot, scan it too.
+        if (auto* tes = RE::TES::GetSingleton(); tes && tes->interiorCell) {
+            if (auto* loaded = tes->interiorCell->GetRuntimeData().loadedData; loaded && loaded->cell3D) {
+                if (!worldRoot || !IsDescendantOf(loaded->cell3D.get(), worldRoot)) {
+                    m_stack.emplace_back(loaded->cell3D.get());
+                }
+            }
         }
         if (auto* player = RE::PlayerCharacter::GetSingleton()) {
             if (auto* fp = player->Get3D(true)) {
@@ -177,18 +306,29 @@ namespace stt::skse
 
         float factor = 0.0f;
         if (shapeData->rawVertexData && shapeData->rawIndexData) {
-            const auto& vdesc = shapeData->vertexDesc;
+            auto vdesc = shapeData->vertexDesc;
+            auto rawDesc = std::bit_cast<std::uint64_t>(vdesc);
+            if ((rawDesc & 0xFu) == 0u) {
+                vdesc = grd.vertexDesc;
+                rawDesc = std::bit_cast<std::uint64_t>(vdesc);
+            }
             if (vdesc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) &&
                 vdesc.HasFlag(RE::BSGraphics::Vertex::VF_UV)) {
                 // Skyrim SSE VertexDesc low nibble stores vertex stride in 4-byte dwords.
-                const auto rawDesc = std::bit_cast<std::uint64_t>(vdesc);
+                // VA_POSITION is ALWAYS at byte offset 0 (CommonLibSSE-NG's GetAttributeOffset(VA_POSITION)
+                // actually reads bits 4..7 = DynamicVertexSize/4, NOT position offset!).
                 const std::uint32_t stride = static_cast<std::uint32_t>((rawDesc & 0xFu) * 4u);
-                const std::uint32_t posOffset = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
-                const std::uint32_t uvOffset = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
                 const bool fullPrec = vdesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
+                const std::uint32_t posOffset = 0u;
+                const std::uint32_t minPosBytes = fullPrec ? 12u : 6u;
+                const std::uint32_t uvOffset = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
 
                 const auto& trd = tri->GetTrishapeRuntimeData();
-                if (stride >= 12u && trd.vertexCount >= 3u && trd.triangleCount > 0u) {
+                if (stride >= minPosBytes + 4u &&
+                    uvOffset >= minPosBytes &&
+                    uvOffset + 4u <= stride &&
+                    trd.vertexCount >= 3u &&
+                    trd.triangleCount > 0u) {
                     if (const auto computed = ComputeMeshTexelFactor(
                             shapeData->rawVertexData,
                             stride,
@@ -217,36 +357,15 @@ namespace stt::skse
         bool pinnedFullRes)
     {
         const auto& grd = geom->GetGeometryRuntimeData();
-        auto* shaderProp = grd.shaderProperty.get();
-        if (!shaderProp) {
-            return;
-        }
+        GatherShaderPropertyTextures(grd.shaderProperty.get(), demand, manager, pinnedFullRes, m_passTexSubmits);
 
-        // Fast direct material inspection covers Lighting and Effect shaders cleanly.
-        if (auto* mat = shaderProp->material) {
-            const auto type = mat->GetType();
-            if (type == RE::BSShaderMaterial::Type::kLighting) {
-                auto* lmat = static_cast<RE::BSLightingShaderMaterialBase*>(mat);
-                RE::NiSourceTexture* textures[16]{};
-                lmat->GetTextures(textures);
-                for (auto* tex : textures) {
-                    if (tex) {
-                        SubmitSourceTexture(tex, demand, manager, pinnedFullRes);
-                    }
-                }
-                return;
-            }
-            if (type == RE::BSShaderMaterial::Type::kEffect) {
-                auto* emat = static_cast<RE::BSEffectShaderMaterial*>(mat);
-                SubmitSourceTexture(emat->sourceTexture.get(), demand, manager, pinnedFullRes);
-                SubmitSourceTexture(emat->greyscaleTexture.get(), demand, manager, pinnedFullRes);
-                return;
+        // Multi-index meshes (e.g. snow/moss/blended stone architecture) carry a second shader property.
+        if (auto* multi = geom->AsMultiIndexTriShape()) {
+            const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+            if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
+                GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), demand, manager, pinnedFullRes, m_passTexSubmits);
             }
         }
-
-        // Fallback visitor for any other BSShaderProperty subclass.
-        TextureGatherVisitor visitor(demand, manager, pinnedFullRes);
-        shaderProp->ForEachTexture(visitor);
     }
 
     void SceneScanner::ProcessGeometry(
@@ -259,6 +378,8 @@ namespace stt::skse
             return;
         }
 
+        ++m_passGeoms;
+
         DemandEstimate demand{};
         if (pinnedFullRes) {
             demand.requiredPixels = 8192.0f;
@@ -266,10 +387,44 @@ namespace stt::skse
             demand.inFront = true;
         } else {
             MeshDemandInput input{};
-            input.worldCenter = { geom->worldBound.center.x, geom->worldBound.center.y, geom->worldBound.center.z };
-            input.worldRadius = std::max(1.0f, geom->worldBound.radius);
-            input.worldScale = std::max(0.01f, geom->world.scale);
+            const float worldScale = std::max(0.01f, std::isfinite(geom->world.scale) ? geom->world.scale : 1.0f);
+            input.worldScale = worldScale;
+
+            // Prefer live worldBound, but fall back cleanly if a static/modded NIF has zero/uninitialized worldBound
+            // (otherwise center=(0,0,0), radius=1 would pin nearby architecture/doors at 256px forever!).
+            if (std::isfinite(geom->worldBound.radius) && geom->worldBound.radius > 0.01f &&
+                std::isfinite(geom->worldBound.center.x) && std::isfinite(geom->worldBound.center.y) && std::isfinite(geom->worldBound.center.z)) {
+                input.worldCenter = { geom->worldBound.center.x, geom->worldBound.center.y, geom->worldBound.center.z };
+                input.worldRadius = geom->worldBound.radius;
+            } else {
+                ++m_passZeroBounds;
+                const auto& mb = geom->GetModelData().modelBound;
+                if (std::isfinite(mb.radius) && mb.radius > 0.01f) {
+                    const RE::NiPoint3 wc = geom->world * mb.center;
+                    input.worldCenter = { wc.x, wc.y, wc.z };
+                    input.worldRadius = std::max(1.0f, mb.radius * worldScale);
+                } else {
+                    bool foundParentBound = false;
+                    RE::NiNode* p = geom->parent;
+                    for (int depth = 0; p && depth < 4; ++depth, p = p->parent) {
+                        if (std::isfinite(p->worldBound.radius) && p->worldBound.radius > 0.01f) {
+                            input.worldCenter = { p->worldBound.center.x, p->worldBound.center.y, p->worldBound.center.z };
+                            input.worldRadius = p->worldBound.radius;
+                            foundParentBound = true;
+                            break;
+                        }
+                    }
+                    if (!foundParentBound) {
+                        input.worldCenter = { geom->world.translate.x, geom->world.translate.y, geom->world.translate.z };
+                        input.worldRadius = 128.0f * worldScale;
+                    }
+                }
+            }
+
             input.localTexelFactor = GetOrComputeTexelFactor(geom);
+            if (input.localTexelFactor > 0.0f) {
+                ++m_passTexelHits;
+            }
             demand = ComputeDemandEstimate(camera, input, m_config.safetyMultiplier);
         }
 
@@ -284,7 +439,8 @@ namespace stt::skse
         ScanInventoryPreviews(manager);
 
         CameraView camera{};
-        if (!ReadActiveCamera(camera)) {
+        CameraDiagnostics camDiag{};
+        if (!ReadActiveCamera(camera, m_diagLogPending ? &camDiag : nullptr)) {
             m_lastStepMs = 0.0;
             return;
         }
@@ -306,6 +462,7 @@ namespace stt::skse
             if (!obj || obj->GetAppCulled()) {
                 continue;
             }
+            ++m_passNodes;
 
             if (auto* geom = obj->AsGeometry()) {
                 ProcessGeometry(geom, camera, manager, false);
@@ -329,8 +486,47 @@ namespace stt::skse
         }
 
         if (m_stack.empty()) {
-            manager.EndSceneScanPass();
+            ScanPassSummary summary{};
+            manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr);
             ++m_completedPasses;
+            if (m_diagLogPending) {
+                m_diagLogPending = false;
+                logger::info(
+                    "[SceneScanner] Pass #{} diag: pos=({:.0f},{:.0f},{:.0f}) fwd=({:.2f},{:.2f},{:.2f}) ray={} dotCol=({:.2f},{:.2f},{:.2f}) | "
+                    "fTop={:.3f} fNear={:.2f} worldFOV={:.1f} -> vFov={:.1f}deg screen={:.0f}x{:.0f} | "
+                    "nodes={} geoms={} zeroBound={} texelHits={} submits={} | "
+                    "seen={}/{} (mip0={} mip1={} mip2={} mip3+={} pinned={} unseen={})",
+                    m_completedPasses,
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                    camera.forward.x,
+                    camera.forward.y,
+                    camera.forward.z,
+                    camDiag.usedCenterRay,
+                    camDiag.dotCol0,
+                    camDiag.dotCol1,
+                    camDiag.dotCol2,
+                    camDiag.frustumTop,
+                    camDiag.frustumNear,
+                    camDiag.worldFovDeg,
+                    camera.verticalFovRadians * kRadToDeg,
+                    camDiag.screenW,
+                    camDiag.screenH,
+                    m_passNodes,
+                    m_passGeoms,
+                    m_passZeroBounds,
+                    m_passTexelHits,
+                    m_passTexSubmits,
+                    summary.seenTextures,
+                    summary.totalActive,
+                    summary.targetMip0,
+                    summary.targetMip1,
+                    summary.targetMip2,
+                    summary.targetMip3Plus,
+                    summary.pinnedOrExcluded,
+                    summary.unseenTextures);
+            }
         }
 
         m_lastStepMs = std::chrono::duration<double, std::milli>(
