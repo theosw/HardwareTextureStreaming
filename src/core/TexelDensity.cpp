@@ -238,7 +238,8 @@ namespace stt
         std::uint32_t alwaysResidentMip,
         std::uint32_t minAllowedMip,
         float requiredPixels,
-        float lodBias) noexcept
+        float lodBias,
+        std::uint32_t currentMip) noexcept
     {
         if (textureMaxDim == 0 || alwaysResidentMip == 0) {
             return 0;
@@ -253,7 +254,20 @@ namespace stt
         if (biasedMip <= static_cast<float>(floorMip)) {
             return floorMip;
         }
-        const auto rounded = static_cast<std::uint32_t>(std::floor(biasedMip + 0.15f));
-        return std::clamp(rounded, floorMip, alwaysResidentMip);
+        const auto promoteRounded = std::clamp(
+            static_cast<std::uint32_t>(std::floor(biasedMip + 0.15f)),
+            floorMip,
+            alwaysResidentMip);
+
+        // Hysteresis deadband (0.35 mip levels = ~27% requiredPixels): snappy promotion, resistant to
+        // eviction ping-pong when camera distance/angle hovers near a mip transition threshold.
+        if (currentMip <= alwaysResidentMip && promoteRounded > currentMip) {
+            const float demoteVal = biasedMip - 0.20f;
+            const auto demoteRounded = (demoteVal <= static_cast<float>(floorMip))
+                ? floorMip
+                : std::clamp(static_cast<std::uint32_t>(std::floor(demoteVal)), floorMip, alwaysResidentMip);
+            return std::max(currentMip, demoteRounded);
+        }
+        return promoteRounded;
     }
 }

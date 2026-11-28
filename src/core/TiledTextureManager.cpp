@@ -22,7 +22,8 @@ namespace stt
         // D3D11_QUERY_EVENT confirms GPU retirement (safely exceeding DLSS-G's
         // SetMaximumFrameLatency=4 + generated frames and Alt-Tab stalls).
         constexpr std::uint64_t kTileReclaimFenceFrames = 8;
-        constexpr std::uint64_t kTrimShrinkCooldownFrames = 30;
+        constexpr std::uint64_t kTrimShrinkCooldownFrames = 180;
+        constexpr std::uint64_t kCompactPostPromoCooldownFrames = 120;
 
         class DestroySentinel final : public IUnknown
         {
@@ -933,7 +934,8 @@ namespace stt
                     e.alwaysResidentMip,
                     e.minAllowedMip,
                     e.passMaxRequiredPx,
-                    m_config.lodBias);
+                    m_config.lodBias,
+                    e.mappedTopMip);
                 e.targetMip = desired;
                 if (desired <= e.mappedTopMip) {
                     e.lastNeededHighTime = m_elapsedSeconds;
@@ -1241,6 +1243,7 @@ namespace stt
                     e.currentMinLod = static_cast<float>(e.mappedTopMip);
                     m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
                 }
+                m_lastPromotionFrame = m_frameIndex;
                 m_totalPromotions.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -1372,6 +1375,23 @@ namespace stt
             return;
         }
 
+        // Scale eviction delay by pool pressure: keep textures warm 2x longer when >55% of pool budget
+        // is free (prevents spin-around disk/upload churn), and tighten smoothly to 0.5x above 75% usage.
+        const auto poolStats = m_tilePool.GetStats();
+        const double pressure = (poolStats.budgetTiles > 0)
+            ? static_cast<double>(poolStats.liveTiles + poolStats.pendingFreeTiles) / static_cast<double>(poolStats.budgetTiles)
+            : 1.0;
+        double delayScale = 1.0;
+        if (pressure <= 0.45) {
+            delayScale = 2.0;
+        } else if (pressure >= 0.75) {
+            delayScale = 0.5;
+        } else {
+            const double t = (pressure - 0.45) / (0.75 - 0.45);
+            delayScale = 2.0 - 1.5 * t;
+        }
+        const double effectiveEvictDelay = m_config.evictDelaySeconds * delayScale;
+
         std::scoped_lock lk(m_entriesMutex);
         for (auto& [id, entryPtr] : m_entries) {
             auto& e = *entryPtr;
@@ -1379,7 +1399,7 @@ namespace stt
                 continue;
             }
             if (e.targetMip > e.mappedTopMip &&
-                (m_elapsedSeconds - e.lastNeededHighTime) >= m_config.evictDelaySeconds) {
+                (m_elapsedSeconds - e.lastNeededHighTime) >= effectiveEvictDelay) {
                 EvictEntryToMip(e, e.targetMip);
             }
         }
@@ -1617,6 +1637,12 @@ namespace stt
             return;
         }
 
+        // Hold off compaction/shrinking right after active promotion bursts so we don't pay CopyTiles +
+        // ResizeTilePool churn while the player is actively turning or loading into a busy area.
+        if (m_lastPromotionFrame > 0 && m_frameIndex < m_lastPromotionFrame + kCompactPostPromoCooldownFrames) {
+            return;
+        }
+
         // Trim completely free trailing chunks only when no deferred frees are still pending
         // and outside the shrink cooldown window so ResizeTilePool never churns WDDM VRAM.
         if (m_tilePool.GetStats().pendingFreeTiles == 0 &&
@@ -1627,7 +1653,7 @@ namespace stt
         }
 
         std::uint32_t targetEndTile = 0;
-        if (!m_tilePool.ShouldCompact(targetEndTile)) {
+        if (!m_tilePool.ShouldCompact(targetEndTile, 3u)) {
             if (m_compactScratchBuffer && m_frameIndex > m_lastCompactionFrame + 120u) {
                 m_compactScratchBuffer.Reset();
                 m_compactScratchTiles = 0;

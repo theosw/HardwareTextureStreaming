@@ -27,9 +27,9 @@ namespace stt
         float safetyMultiplier = 1.35f;
         float lodBias = 0.0f;
         float fadeDurationMs = 150.0f;
-        double evictDelaySeconds = 4.0;
+        double evictDelaySeconds = 8.0;
         double uploadBudgetMBPerFrame = 8.0;
-        double sceneScanBudgetMs = 0.35;
+        double sceneScanBudgetMs = 0.50;
         std::uint32_t workerThreads = 1;
         bool verifyDdsBeforeEvict = true;
 

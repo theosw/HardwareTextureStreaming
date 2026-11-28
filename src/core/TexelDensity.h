@@ -80,10 +80,13 @@ namespace stt
         float safetyMultiplier) noexcept;
 
     // Converts required pixel edge length into desired finest mip index [0 .. alwaysResidentMip].
+    // When currentMip <= alwaysResidentMip is supplied, applies a 0.35-mip hysteresis deadband
+    // against eviction so textures near a distance boundary do not ping-pong between adjacent mips.
     [[nodiscard]] std::uint32_t ComputeTargetMip(
         std::uint32_t textureMaxDim,
         std::uint32_t alwaysResidentMip,
         std::uint32_t minAllowedMip,
         float requiredPixels,
-        float lodBias) noexcept;
+        float lodBias,
+        std::uint32_t currentMip = 0xFFFFFFFFu) noexcept;
 }

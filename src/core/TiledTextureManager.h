@@ -363,6 +363,7 @@ namespace stt
         std::uint64_t m_gpuCompletedFrame = 0;
         std::uint64_t m_lastFencedFrame = 0;
         std::uint64_t m_lastTrimFrame = 0;
+        std::uint64_t m_lastPromotionFrame = 0;
         std::deque<GpuFrameFence> m_gpuFences;
         std::vector<Microsoft::WRL::ComPtr<ID3D11Query>> m_freeGpuQueries;
         double m_elapsedSeconds = 0.0;

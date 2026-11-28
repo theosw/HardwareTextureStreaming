@@ -89,8 +89,9 @@ namespace stt
         };
         static_assert(sizeof(RawDDSHeaderDX10) == 20);
 
-        DXGI_FORMAT LegacyPixelFormatToDXGI(const RawDDSPixelFormat& pf) noexcept
+        DXGI_FORMAT LegacyPixelFormatToDXGI(const RawDDSPixelFormat& pf, bool& outExpand24To32) noexcept
         {
+            outExpand24To32 = false;
             if (pf.flags & kDDPF_FOURCC) {
                 switch (pf.fourCC) {
                 case kFourCC_DXT1: return DXGI_FORMAT_BC1_UNORM;
@@ -104,6 +105,8 @@ namespace stt
                 case kFourCC_ATI2:
                 case kFourCC_BC5U: return DXGI_FORMAT_BC5_UNORM;
                 case kFourCC_BC5S: return DXGI_FORMAT_BC5_SNORM;
+                case 21: return DXGI_FORMAT_B8G8R8A8_UNORM; // D3DFMT_A8R8G8B8
+                case 22: return DXGI_FORMAT_B8G8R8X8_UNORM; // D3DFMT_X8R8G8B8
                 case 36: return DXGI_FORMAT_R16G16B16A16_UNORM;
                 case 110: return DXGI_FORMAT_R16G16B16A16_SNORM;
                 case 111: return DXGI_FORMAT_R16_FLOAT;
@@ -119,7 +122,8 @@ namespace stt
             if (pf.flags & kDDPF_RGB) {
                 if (pf.rgbBitCount == 32) {
                     if (pf.rBitMask == 0x000000FFu && pf.gBitMask == 0x0000FF00u &&
-                        pf.bBitMask == 0x00FF0000u && pf.aBitMask == 0xFF000000u) {
+                        pf.bBitMask == 0x00FF0000u &&
+                        (pf.aBitMask == 0xFF000000u || pf.aBitMask == 0x00000000u)) {
                         return DXGI_FORMAT_R8G8B8A8_UNORM;
                     }
                     if (pf.rBitMask == 0x00FF0000u && pf.gBitMask == 0x0000FF00u &&
@@ -132,6 +136,16 @@ namespace stt
                     }
                     if (pf.rBitMask == 0x0000FFFFu && pf.gBitMask == 0xFFFF0000u) {
                         return DXGI_FORMAT_R16G16_UNORM;
+                    }
+                } else if (pf.rgbBitCount == 24) {
+                    // Legacy 24-bit BGR (D3DFMT_R8G8B8) -> Skyrim uploads as 32-bit DXGI_FORMAT_B8G8R8X8_UNORM.
+                    if (pf.rBitMask == 0x00FF0000u && pf.gBitMask == 0x0000FF00u && pf.bBitMask == 0x000000FFu) {
+                        outExpand24To32 = true;
+                        return DXGI_FORMAT_B8G8R8X8_UNORM;
+                    }
+                    if (pf.rBitMask == 0x000000FFu && pf.gBitMask == 0x0000FF00u && pf.bBitMask == 0x00FF0000u) {
+                        outExpand24To32 = true;
+                        return DXGI_FORMAT_R8G8B8A8_UNORM;
                     }
                 } else if (pf.rgbBitCount == 16) {
                     if (pf.rBitMask == 0x7C00u && pf.gBitMask == 0x03E0u &&
@@ -157,6 +171,23 @@ namespace stt
             }
 
             return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    void Expand24BitMipTo32Bit(
+        const std::uint8_t* src24,
+        std::uint32_t width,
+        std::uint32_t height,
+        std::vector<std::uint8_t>& out32)
+    {
+        const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        out32.resize(pixelCount * 4u);
+        std::uint8_t* dst = out32.data();
+        for (std::size_t i = 0; i < pixelCount; ++i) {
+            dst[i * 4u + 0u] = src24[i * 3u + 0u];
+            dst[i * 4u + 1u] = src24[i * 3u + 1u];
+            dst[i * 4u + 2u] = src24[i * 3u + 2u];
+            dst[i * 4u + 3u] = 0xFFu;
         }
     }
 
@@ -412,7 +443,7 @@ namespace stt
             }
             info.pixelDataOffset += sizeof(RawDDSHeaderDX10);
         } else {
-            info.format = LegacyPixelFormatToDXGI(hdr.ddspf);
+            info.format = LegacyPixelFormatToDXGI(hdr.ddspf, info.expand24To32);
         }
 
         info.layout = GetFormatLayout(info.format);
@@ -424,7 +455,17 @@ namespace stt
         info.mips.reserve(info.mipCount);
         std::uint64_t offset = info.pixelDataOffset;
         for (std::uint32_t mip = 0; mip < info.mipCount; ++mip) {
-            const MipLayout ml = ComputeMipLayout(info.format, info.width, info.height, mip, offset);
+            MipLayout ml{};
+            if (info.expand24To32) {
+                ml.width = std::max<std::uint32_t>(1u, info.width >> mip);
+                ml.height = std::max<std::uint32_t>(1u, info.height >> mip);
+                ml.rowPitch = ml.width * 3u;
+                ml.slicePitch = ml.rowPitch * ml.height;
+                ml.byteOffset = offset;
+                ml.byteSize = ml.slicePitch;
+            } else {
+                ml = ComputeMipLayout(info.format, info.width, info.height, mip, offset);
+            }
             info.mips.push_back(ml);
             offset += ml.byteSize;
         }

@@ -109,6 +109,14 @@ TEST_CASE("ComputeTargetMip maps required pixels to mip tiers and respects floor
 
     // Negative LOD bias streams 1 tier sharper
     REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 1024.0f, -1.0f) == 1);
+
+    // Hysteresis deadband: once at Mip 0, slight demand dip past promotion edge (e.g. 2100 px -> rawMip=0.96)
+    // must hold Mip 0 instead of ping-ponging to Mip 1, until demand drops clearly past 1.20 mips (< ~1780 px).
+    REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 2100.0f, 0.0f) == 1);     // Without hysteresis -> Mip 1
+    REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 2100.0f, 0.0f, 0u) == 0); // Already at Mip 0 -> stays Mip 0
+    REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 1600.0f, 0.0f, 0u) == 1); // Clear drop -> demotes to Mip 1
+    // Promotions remain immediate regardless of currentMip
+    REQUIRE(stt::ComputeTargetMip(4096, 4, 0, 2400.0f, 0.0f, 2u) == 0);
 }
 
 TEST_CASE("ComputeVerticalFovRadians handles both unit-plane and near-plane-scaled NiFrustum::fTop", "[texel]")

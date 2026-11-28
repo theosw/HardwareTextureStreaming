@@ -36,11 +36,19 @@ namespace stt
         std::uint32_t arraySize = 1;
         bool isCubemap = false;
         bool isVolume = false;
+        bool expand24To32 = false; // Legacy 24-bit BGR/RGB DDS expanded to 32-bit BGRX/RGBA on upload
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         FormatLayout layout{};
         std::uint32_t pixelDataOffset = 0; // 128 for legacy DDS, 148 for DX10 DDS
         std::vector<MipLayout> mips;
     };
+
+    // Expands packed 24-bit per-pixel mip data (3 bytes/pixel) into 32-bit (4 bytes/pixel, alpha=0xFF).
+    void Expand24BitMipTo32Bit(
+        const std::uint8_t* src24,
+        std::uint32_t width,
+        std::uint32_t height,
+        std::vector<std::uint8_t>& out32);
 
     inline constexpr std::uint32_t kDDSHeaderMaxBytes = 148;
 

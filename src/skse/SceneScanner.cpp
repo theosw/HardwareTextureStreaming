@@ -248,21 +248,26 @@ namespace stt::skse
 
     void SceneScanner::ScanInventoryPreviews(TiledTextureManager& manager)
     {
-        auto* inv3d = RE::Inventory3DManager::GetSingleton();
-        if (!inv3d) {
-            return;
-        }
-        const auto& rd = inv3d->GetRuntimeData();
-        if (rd.loadedModels.empty()) {
-            return;
-        }
-
         CameraView dummyCam{};
         std::vector<RE::NiAVObject*> localStack;
-        for (const auto& model : rd.loadedModels) {
-            if (model.spModel) {
-                localStack.push_back(model.spModel.get());
+        if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+            const auto& rd = inv3d->GetRuntimeData();
+            for (const auto& model : rd.loadedModels) {
+                if (model.spModel) {
+                    localStack.push_back(model.spModel.get());
+                }
             }
+        }
+        if (auto* ui3d = RE::UI3DSceneManager::GetSingleton()) {
+            RE::BSSpinLockGuard lk(ui3d->lock);
+            for (const auto& menuObj : ui3d->menuObjects) {
+                if (menuObj) {
+                    localStack.push_back(menuObj.get());
+                }
+            }
+        }
+        if (localStack.empty()) {
+            return;
         }
         while (!localStack.empty()) {
             auto* obj = localStack.back();
@@ -470,6 +475,12 @@ namespace stt::skse
                 const auto& children = node->GetChildren();
                 for (std::uint16_t i = 0; i < children.size(); ++i) {
                     if (auto* child = children[i].get()) {
+                        if (child->GetAppCulled()) {
+                            continue;
+                        }
+                        if (auto* childNode = child->AsNode(); childNode && childNode->GetChildren().empty()) {
+                            continue;
+                        }
                         m_stack.emplace_back(child);
                     }
                 }
@@ -489,6 +500,9 @@ namespace stt::skse
             ScanPassSummary summary{};
             manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr);
             ++m_completedPasses;
+            if ((m_completedPasses & 255u) == 0u) {
+                m_texelFactorCache.clear();
+            }
             if (m_diagLogPending) {
                 m_diagLogPending = false;
                 logger::info(

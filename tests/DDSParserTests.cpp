@@ -118,3 +118,73 @@ TEST_CASE("DiskDDSFileReader reads partial mip slices accurately", "[dds]")
 
     std::filesystem::remove_all(tempDir);
 }
+
+TEST_CASE("ParseDDSHeader and DiskDDSFileReader expand legacy 24-bit BGR DDS to 32-bit BGRX", "[dds]")
+{
+    // Matches Skyrim mod normal maps such as ElderWand_n.dds (pfFlags=0x40, bpp=24, R=0xFF0000, G=0xFF00, B=0xFF).
+    std::vector<std::uint8_t> hdr(128, 0);
+    std::memcpy(hdr.data(), "DDS ", 4);
+    const std::uint32_t hdrSize = 124;
+    const std::uint32_t dim = 8;
+    const std::uint32_t mips = 4;
+    const std::uint32_t pfSize = 32;
+    const std::uint32_t pfFlags = 0x40u; // DDPF_RGB
+    const std::uint32_t bpp = 24;
+    const std::uint32_t rMask = 0x00FF0000u;
+    const std::uint32_t gMask = 0x0000FF00u;
+    const std::uint32_t bMask = 0x000000FFu;
+    std::memcpy(hdr.data() + 4, &hdrSize, 4);
+    std::memcpy(hdr.data() + 12, &dim, 4);
+    std::memcpy(hdr.data() + 16, &dim, 4);
+    std::memcpy(hdr.data() + 28, &mips, 4);
+    std::memcpy(hdr.data() + 76, &pfSize, 4);
+    std::memcpy(hdr.data() + 80, &pfFlags, 4);
+    std::memcpy(hdr.data() + 88, &bpp, 4);
+    std::memcpy(hdr.data() + 92, &rMask, 4);
+    std::memcpy(hdr.data() + 96, &gMask, 4);
+    std::memcpy(hdr.data() + 100, &bMask, 4);
+
+    const auto parsed = stt::ParseDDSHeader(hdr);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->format == DXGI_FORMAT_B8G8R8X8_UNORM);
+    REQUIRE(parsed->expand24To32);
+    REQUIRE(parsed->mips.size() == 4);
+    REQUIRE(parsed->mips[0].byteSize == 8 * 8 * 3);
+    REQUIRE(parsed->mips[1].byteOffset == 128 + 8 * 8 * 3);
+    REQUIRE(parsed->mips[1].byteSize == 4 * 4 * 3);
+
+    const auto tempDir = std::filesystem::temp_directory_path() / "stt_dds_24bit_test";
+    std::filesystem::create_directories(tempDir);
+    const auto filePath = tempDir / "legacy_24bit_n.dds";
+    {
+        std::ofstream out(filePath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        for (std::uint32_t m = 0; m < parsed->mipCount; ++m) {
+            const auto& ml = parsed->mips[m];
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(ml.byteSize));
+            for (std::size_t p = 0; p + 2 < raw.size(); p += 3) {
+                raw[p + 0] = static_cast<std::uint8_t>(0x10 + m); // B
+                raw[p + 1] = static_cast<std::uint8_t>(0x40 + m); // G
+                raw[p + 2] = static_cast<std::uint8_t>(0x80 + m); // R
+            }
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        }
+    }
+
+    stt::DiskDDSFileReader reader(tempDir);
+    std::vector<stt::ReadMipPayload> payloads;
+    REQUIRE(reader.ReadMips("legacy_24bit_n.dds", *parsed, 0, 1, payloads));
+    REQUIRE(payloads.size() == 2);
+    REQUIRE(payloads[0].rowPitch == 8 * 4);
+    REQUIRE(payloads[0].bytes.size() == 8 * 8 * 4);
+    REQUIRE(payloads[0].bytes[0] == 0x10);
+    REQUIRE(payloads[0].bytes[1] == 0x40);
+    REQUIRE(payloads[0].bytes[2] == 0x80);
+    REQUIRE(payloads[0].bytes[3] == 0xFF);
+    REQUIRE(payloads[1].rowPitch == 4 * 4);
+    REQUIRE(payloads[1].bytes.size() == 4 * 4 * 4);
+    REQUIRE(payloads[1].bytes[0] == 0x11);
+    REQUIRE(payloads[1].bytes[3] == 0xFF);
+
+    std::filesystem::remove_all(tempDir);
+}
