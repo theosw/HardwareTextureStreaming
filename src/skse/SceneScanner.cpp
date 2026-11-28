@@ -87,7 +87,7 @@ namespace stt::skse
                 const auto type = mat->GetType();
                 if (type == RE::BSShaderMaterial::Type::kLighting) {
                     auto* lmat = static_cast<RE::BSLightingShaderMaterialBase*>(mat);
-                    RE::NiSourceTexture* textures[16]{};
+                    RE::NiSourceTexture* textures[32]{};
                     lmat->GetTextures(textures);
                     for (auto* tex : textures) {
                         if (tex && SubmitSourceTexture(tex, demand, manager, pinnedFullRes)) {
@@ -134,9 +134,11 @@ namespace stt::skse
         m_passNodes = 0;
         m_passGeoms = 0;
         m_passZeroBounds = 0;
+        m_passInstancedGeoms = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
         m_diagLogPending = true;
+        m_postResetBurst = true;
     }
 
     bool SceneScanner::ReadActiveCamera(CameraView& outCamera, CameraDiagnostics* outDiag) const
@@ -221,6 +223,7 @@ namespace stt::skse
         m_passNodes = 0;
         m_passGeoms = 0;
         m_passZeroBounds = 0;
+        m_passInstancedGeoms = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
 
@@ -235,6 +238,11 @@ namespace stt::skse
                     m_stack.emplace_back(loaded->cell3D.get());
                 }
             }
+        }
+        // Push grass root and player LAST onto the LIFO stack so nearby grass and player textures
+        // are scanned and eagerly promoted on Frame 1 right after a load screen!
+        if (auto* grassMgr = RE::BGSGrassManager::GetSingleton(); grassMgr && grassMgr->enableGrass && grassMgr->grassNode) {
+            m_stack.emplace_back(grassMgr->grassNode.get());
         }
         if (auto* player = RE::PlayerCharacter::GetSingleton()) {
             if (auto* fp = player->Get3D(true)) {
@@ -391,46 +399,91 @@ namespace stt::skse
             demand.priority = 1e6f;
             demand.inFront = true;
         } else {
-            MeshDemandInput input{};
             const float worldScale = std::max(0.01f, std::isfinite(geom->world.scale) ? geom->world.scale : 1.0f);
-            input.worldScale = worldScale;
+            const float localTexelFactor = GetOrComputeTexelFactor(geom);
+            if (localTexelFactor > 0.0f) {
+                ++m_passTexelHits;
+            }
 
-            // Prefer live worldBound, but fall back cleanly if a static/modded NIF has zero/uninitialized worldBound
-            // (otherwise center=(0,0,0), radius=1 would pin nearby architecture/doors at 256px forever!).
-            if (std::isfinite(geom->worldBound.radius) && geom->worldBound.radius > 0.01f &&
-                std::isfinite(geom->worldBound.center.x) && std::isfinite(geom->worldBound.center.y) && std::isfinite(geom->worldBound.center.z)) {
-                input.worldCenter = { geom->worldBound.center.x, geom->worldBound.center.y, geom->worldBound.center.z };
-                input.worldRadius = geom->worldBound.radius;
-            } else {
-                ++m_passZeroBounds;
-                const auto& mb = geom->GetModelData().modelBound;
-                if (std::isfinite(mb.radius) && mb.radius > 0.01f) {
-                    const RE::NiPoint3 wc = geom->world * mb.center;
-                    input.worldCenter = { wc.x, wc.y, wc.z };
-                    input.worldRadius = std::max(1.0f, mb.radius * worldScale);
-                } else {
-                    bool foundParentBound = false;
-                    RE::NiNode* p = geom->parent;
-                    for (int depth = 0; p && depth < 4; ++depth, p = p->parent) {
-                        if (std::isfinite(p->worldBound.radius) && p->worldBound.radius > 0.01f) {
-                            input.worldCenter = { p->worldBound.center.x, p->worldBound.center.y, p->worldBound.center.z };
-                            input.worldRadius = p->worldBound.radius;
-                            foundParentBound = true;
-                            break;
+            // Instanced clusters (all Skyrim grass via BSMultiStreamInstanceTriShape) sit at world origin (0,0,0)
+            // with zero/local worldBound while their real world-space clusters live in instanceGroups (BSMultiBoundAABB).
+            // Evaluate demand against the closest / highest-demand active InstanceGroup so nearby grass streams full-res!
+            bool usedInstanceGroups = false;
+            if (geom->GetType() == RE::BSGeometry::Type::kMultiStreamInstanceTriShape) {
+                auto* multi = static_cast<RE::BSMultiStreamInstanceTriShape*>(geom);
+                const auto& mrd = multi->GetMultiStreamTrishapeRuntimeData();
+                if (!mrd.instanceGroups.empty()) {
+                    DemandEstimate best{};
+                    bool foundAny = false;
+                    for (auto* grp : mrd.instanceGroups) {
+                        if (!grp || grp->instanceCount == 0u) {
+                            continue;
+                        }
+                        if (!std::isfinite(grp->center.x) || !std::isfinite(grp->center.y) || !std::isfinite(grp->center.z)) {
+                            continue;
+                        }
+                        const float sx = std::isfinite(grp->size.x) ? std::fabs(grp->size.x) : 64.0f;
+                        const float sy = std::isfinite(grp->size.y) ? std::fabs(grp->size.y) : 64.0f;
+                        const float sz = std::isfinite(grp->size.z) ? std::fabs(grp->size.z) : 32.0f;
+                        const float radius = std::max(16.0f, std::sqrt(sx * sx + sy * sy + sz * sz));
+
+                        MeshDemandInput grpInput{};
+                        grpInput.worldCenter = { grp->center.x, grp->center.y, grp->center.z };
+                        grpInput.worldRadius = radius;
+                        grpInput.worldScale = worldScale;
+                        grpInput.localTexelFactor = localTexelFactor;
+                        const auto d = ComputeDemandEstimate(camera, grpInput, m_config.safetyMultiplier);
+                        if (!foundAny || d.requiredPixels > best.requiredPixels) {
+                            best = d;
+                            foundAny = true;
                         }
                     }
-                    if (!foundParentBound) {
-                        input.worldCenter = { geom->world.translate.x, geom->world.translate.y, geom->world.translate.z };
-                        input.worldRadius = 128.0f * worldScale;
+                    if (foundAny) {
+                        demand = best;
+                        usedInstanceGroups = true;
+                        ++m_passInstancedGeoms;
                     }
                 }
             }
 
-            input.localTexelFactor = GetOrComputeTexelFactor(geom);
-            if (input.localTexelFactor > 0.0f) {
-                ++m_passTexelHits;
+            if (!usedInstanceGroups) {
+                MeshDemandInput input{};
+                input.worldScale = worldScale;
+                input.localTexelFactor = localTexelFactor;
+
+                // Prefer live worldBound, but fall back cleanly if a static/modded NIF has zero/uninitialized worldBound
+                // (otherwise center=(0,0,0), radius=1 would pin nearby architecture/doors at 256px forever!).
+                if (std::isfinite(geom->worldBound.radius) && geom->worldBound.radius > 0.01f &&
+                    std::isfinite(geom->worldBound.center.x) && std::isfinite(geom->worldBound.center.y) && std::isfinite(geom->worldBound.center.z)) {
+                    input.worldCenter = { geom->worldBound.center.x, geom->worldBound.center.y, geom->worldBound.center.z };
+                    input.worldRadius = geom->worldBound.radius;
+                } else {
+                    ++m_passZeroBounds;
+                    const auto& mb = geom->GetModelData().modelBound;
+                    if (std::isfinite(mb.radius) && mb.radius > 0.01f) {
+                        const RE::NiPoint3 wc = geom->world * mb.center;
+                        input.worldCenter = { wc.x, wc.y, wc.z };
+                        input.worldRadius = std::max(1.0f, mb.radius * worldScale);
+                    } else {
+                        bool foundParentBound = false;
+                        RE::NiNode* p = geom->parent;
+                        for (int depth = 0; p && depth < 4; ++depth, p = p->parent) {
+                            if (std::isfinite(p->worldBound.radius) && p->worldBound.radius > 0.01f) {
+                                input.worldCenter = { p->worldBound.center.x, p->worldBound.center.y, p->worldBound.center.z };
+                                input.worldRadius = p->worldBound.radius;
+                                foundParentBound = true;
+                                break;
+                            }
+                        }
+                        if (!foundParentBound) {
+                            input.worldCenter = { geom->world.translate.x, geom->world.translate.y, geom->world.translate.z };
+                            input.worldRadius = 128.0f * worldScale;
+                        }
+                    }
+                }
+
+                demand = ComputeDemandEstimate(camera, input, m_config.safetyMultiplier);
             }
-            demand = ComputeDemandEstimate(camera, input, m_config.safetyMultiplier);
         }
 
         GatherAndSubmitTextures(geom, demand, manager, pinnedFullRes);
@@ -458,7 +511,12 @@ namespace stt::skse
             }
         }
 
-        const auto budgetNs = static_cast<std::int64_t>(m_config.sceneScanBudgetMs * 1'000'000.0);
+        // First pass after a load/cell transition gets a short 2.0 ms/frame burst so nearby exterior
+        // textures sharpen quickly right after loading instead of waiting 2-3 seconds for Pass #1.
+        const double stepBudgetMs = m_postResetBurst
+            ? std::max(m_config.sceneScanBudgetMs, 2.0)
+            : m_config.sceneScanBudgetMs;
+        const auto budgetNs = static_cast<std::int64_t>(stepBudgetMs * 1'000'000.0);
         std::uint32_t visited = 0;
 
         while (!m_stack.empty()) {
@@ -497,6 +555,7 @@ namespace stt::skse
         }
 
         if (m_stack.empty()) {
+            m_postResetBurst = false;
             ScanPassSummary summary{};
             manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr);
             ++m_completedPasses;
@@ -508,7 +567,7 @@ namespace stt::skse
                 logger::info(
                     "[SceneScanner] Pass #{} diag: pos=({:.0f},{:.0f},{:.0f}) fwd=({:.2f},{:.2f},{:.2f}) ray={} dotCol=({:.2f},{:.2f},{:.2f}) | "
                     "fTop={:.3f} fNear={:.2f} worldFOV={:.1f} -> vFov={:.1f}deg screen={:.0f}x{:.0f} | "
-                    "nodes={} geoms={} zeroBound={} texelHits={} submits={} | "
+                    "nodes={} geoms={} instanced={} zeroBound={} texelHits={} submits={} | "
                     "seen={}/{} (mip0={} mip1={} mip2={} mip3+={} pinned={} unseen={})",
                     m_completedPasses,
                     camera.position.x,
@@ -529,6 +588,7 @@ namespace stt::skse
                     camDiag.screenH,
                     m_passNodes,
                     m_passGeoms,
+                    m_passInstancedGeoms,
                     m_passZeroBounds,
                     m_passTexelHits,
                     m_passTexSubmits,

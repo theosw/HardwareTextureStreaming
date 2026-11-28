@@ -34,7 +34,7 @@ namespace stt::skse
         std::uint32_t g_mainThreadId = 0;
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
         std::atomic<bool> g_scannerResetRequested{ false };
-        double g_postLoadSettleRemainingSec = 2.0;
+        double g_postLoadSettleRemainingSec = 0.5;
         double g_focusSettleRemainingSec = 0.0;
         bool g_wasScanningAllowed = false;
         bool g_wasForeground = true;
@@ -409,7 +409,7 @@ namespace stt::skse
             if (!onMainThread) {
                 g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
-                g_postLoadSettleRemainingSec = 2.0;
+                g_postLoadSettleRemainingSec = 0.5;
                 g_scannerResetRequested.store(true, std::memory_order_release);
                 g_wasScanningAllowed = false;
             } else {
@@ -446,7 +446,7 @@ namespace stt::skse
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
                     if (inTransition) {
-                        g_postLoadSettleRemainingSec = 2.0;
+                        g_postLoadSettleRemainingSec = 0.5;
                         if (g_wasScanningAllowed) {
                             g_scanner.Reset();
                             g_wasScanningAllowed = false;

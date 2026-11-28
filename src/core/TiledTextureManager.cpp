@@ -904,6 +904,32 @@ namespace stt
         if (priority > entry.passMaxPriority) {
             entry.passMaxPriority = priority;
         }
+
+        // Eager promotion: lower targetMip immediately on the first frame a close texture is spotted
+        // (instead of waiting seconds for a full 25k-node exterior scan pass to finish before queueing
+        // the first promotion read). Evictions still only occur after complete passes + evictDelay.
+        if (entry.initializedOnGpu &&
+            !entry.destroyed.load(std::memory_order_acquire) &&
+            !m_config.compatibilityProbeOnly &&
+            m_streamingEnabled.load(std::memory_order_relaxed)) {
+            std::uint32_t desired = entry.minAllowedMip;
+            if (!entry.excluded && !entry.passPinnedFullRes) {
+                const std::uint32_t maxDim = std::max(entry.width, entry.height);
+                desired = ComputeTargetMip(
+                    maxDim,
+                    entry.alwaysResidentMip,
+                    entry.minAllowedMip,
+                    entry.passMaxRequiredPx,
+                    m_config.lodBias,
+                    entry.mappedTopMip);
+            }
+            if (desired < entry.targetMip) {
+                entry.targetMip = desired;
+            }
+            if (desired <= entry.mappedTopMip) {
+                entry.lastNeededHighTime = m_elapsedSeconds;
+            }
+        }
     }
 
     void TiledTextureManager::EndSceneScanPass(ScanPassSummary* outSummary)

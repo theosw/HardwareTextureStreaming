@@ -244,9 +244,8 @@ TEST_CASE("D3D11.2 TiledTextureManager end-to-end GPU streaming, smooth MinLOD f
     REQUIRE(tilesAtStart > 0);
     REQUIRE(tilesAtStart < 10); // Full 1024x1024 RGBA8 Mip0+Mip1 would be 80+ extra tiles!
 
-    // 2. Request close-up demand -> async worker reads Mip 0 & Mip 1, maps tiles, uploads, and smoothly fades MinLOD!
+    // 2. Request close-up demand -> eager promotion queues Mip 0 & Mip 1 immediately without waiting for EndSceneScanPass!
     manager.RecordDemand(tiledTex.Get(), 2048.0f, 5000.0f, false);
-    manager.EndSceneScanPass();
 
     bool promoted = false;
     bool observedMidFade = false;
@@ -279,6 +278,8 @@ TEST_CASE("D3D11.2 TiledTextureManager end-to-end GPU streaming, smooth MinLOD f
 
     const auto tilesAtFullRes = manager.GetTelemetry().pool.liveTiles;
     REQUIRE(tilesAtFullRes > tilesAtStart + 60);
+    // Complete Pass 1 so the next pass starts with a fresh demand accumulator.
+    manager.EndSceneScanPass();
 
     // 3. Walk far away -> wait past evictDelaySeconds -> verify Mip 0 & Mip 1 evict cleanly back to Blue!
     manager.RecordDemand(tiledTex.Get(), 64.0f, 5.0f, false);

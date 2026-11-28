@@ -64,9 +64,11 @@ namespace stt::skse
         std::uint64_t m_completedPasses = 0;
         double m_lastStepMs = 0.0;
         bool m_diagLogPending = true;
+        bool m_postResetBurst = true;
         std::uint32_t m_passNodes = 0;
         std::uint32_t m_passGeoms = 0;
         std::uint32_t m_passZeroBounds = 0;
+        std::uint32_t m_passInstancedGeoms = 0;
         std::uint32_t m_passTexelHits = 0;
         std::uint32_t m_passTexSubmits = 0;
     };
