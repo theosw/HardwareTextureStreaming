@@ -135,6 +135,8 @@ namespace stt::skse
         m_passGeoms = 0;
         m_passZeroBounds = 0;
         m_passInstancedGeoms = 0;
+        m_passSkinnedGeoms = 0;
+        m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
         m_diagLogPending = true;
@@ -224,6 +226,8 @@ namespace stt::skse
         m_passGeoms = 0;
         m_passZeroBounds = 0;
         m_passInstancedGeoms = 0;
+        m_passSkinnedGeoms = 0;
+        m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
 
@@ -236,6 +240,17 @@ namespace stt::skse
             if (auto* loaded = tes->interiorCell->GetRuntimeData().loadedData; loaded && loaded->cell3D) {
                 if (!worldRoot || !IsDescendantOf(loaded->cell3D.get(), worldRoot)) {
                     m_stack.emplace_back(loaded->cell3D.get());
+                }
+            }
+        }
+        // Explicitly prioritize active high-process NPCs (carriage drivers, followers, merchants, combatants)
+        // near the top of the LIFO stack so nearby NPCs are always scanned early and never missed.
+        if (auto* procLists = RE::ProcessLists::GetSingleton()) {
+            for (const auto& handle : procLists->highActorHandles) {
+                if (auto actorPtr = handle.get()) {
+                    if (auto* npc3d = actorPtr->Get3D(false)) {
+                        m_stack.emplace_back(npc3d);
+                    }
                 }
             }
         }
@@ -304,7 +319,30 @@ namespace stt::skse
             return 0.0f;
         }
         const auto& grd = geom->GetGeometryRuntimeData();
-        auto* shapeData = grd.rendererData;
+        const auto& trd = tri->GetTrishapeRuntimeData();
+
+        RE::BSGraphics::TriShape* shapeData = grd.rendererData;
+        RE::BSGraphics::VertexDesc fallbackDesc = grd.vertexDesc;
+        std::uint32_t vertCount = trd.vertexCount;
+        std::uint32_t triCount = trd.triangleCount;
+
+        // Skinned armor/clothing/body meshes store vertex/index buffers inside NiSkinPartition::Partition::buffData
+        // rather than BSGeometry::rendererData.
+        if ((!shapeData || !shapeData->rawVertexData || !shapeData->rawIndexData) &&
+            grd.skinInstance && grd.skinInstance->skinPartition) {
+            const auto* skinPart = grd.skinInstance->skinPartition.get();
+            for (std::uint32_t i = 0; i < skinPart->numPartitions; ++i) {
+                const auto& part = skinPart->partitions[i];
+                if (part.buffData && part.buffData->rawVertexData && part.buffData->rawIndexData &&
+                    part.vertices >= 3u && part.triangles > 0u) {
+                    shapeData = part.buffData;
+                    fallbackDesc = part.vertexDesc;
+                    vertCount = part.vertices;
+                    triCount = part.triangles;
+                    break;
+                }
+            }
+        }
         if (!shapeData) {
             return 0.0f;
         }
@@ -322,7 +360,7 @@ namespace stt::skse
             auto vdesc = shapeData->vertexDesc;
             auto rawDesc = std::bit_cast<std::uint64_t>(vdesc);
             if ((rawDesc & 0xFu) == 0u) {
-                vdesc = grd.vertexDesc;
+                vdesc = fallbackDesc;
                 rawDesc = std::bit_cast<std::uint64_t>(vdesc);
             }
             if (vdesc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) &&
@@ -336,22 +374,21 @@ namespace stt::skse
                 const std::uint32_t minPosBytes = fullPrec ? 12u : 6u;
                 const std::uint32_t uvOffset = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
 
-                const auto& trd = tri->GetTrishapeRuntimeData();
                 if (stride >= minPosBytes + 4u &&
                     uvOffset >= minPosBytes &&
                     uvOffset + 4u <= stride &&
-                    trd.vertexCount >= 3u &&
-                    trd.triangleCount > 0u) {
+                    vertCount >= 3u &&
+                    triCount > 0u) {
                     if (const auto computed = ComputeMeshTexelFactor(
                             shapeData->rawVertexData,
                             stride,
-                            trd.vertexCount,
+                            vertCount,
                             posOffset,
                             fullPrec,
                             uvOffset,
                             true, // Skyrim SSE stores VA_TEXCOORD0 as HALF2
                             shapeData->rawIndexData,
-                            trd.triangleCount,
+                            triCount,
                             192u)) {
                         factor = *computed;
                     }
@@ -482,7 +519,56 @@ namespace stt::skse
                     }
                 }
 
+                // Skinned NPC armor/clothing/body/hands/boots (NiSkinInstance / BSDismemberSkinInstance) frequently
+                // keep stale bind-pose worldBound (e.g. near (0,0,0) when seated/animated on a carriage) or tiny
+                // per-part bounding radii (15-25 units) even though their textures are full-body 2K/4K atlases.
+                const auto& grd = geom->GetGeometryRuntimeData();
+                auto* skin = grd.skinInstance.get();
+                if (skin) {
+                    ++m_passSkinnedGeoms;
+                    Vec3 anchorPos{};
+                    bool hasAnchor = false;
+                    if (skin->rootParent &&
+                        std::isfinite(skin->rootParent->world.translate.x) &&
+                        std::isfinite(skin->rootParent->world.translate.y) &&
+                        std::isfinite(skin->rootParent->world.translate.z)) {
+                        const auto& t = skin->rootParent->world.translate;
+                        if (std::fabs(t.x) + std::fabs(t.y) + std::fabs(t.z) > 1.0f) {
+                            anchorPos = { t.x, t.y, t.z };
+                            hasAnchor = true;
+                        }
+                    }
+                    if (!hasAnchor) {
+                        if (auto* ref = geom->GetUserData()) {
+                            const auto p = ref->GetPosition();
+                            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                                anchorPos = { p.x, p.y, p.z + 64.0f * worldScale };
+                                hasAnchor = true;
+                            }
+                        }
+                    }
+                    if (hasAnchor) {
+                        const float adx = input.worldCenter.x - anchorPos.x;
+                        const float ady = input.worldCenter.y - anchorPos.y;
+                        const float adz = input.worldCenter.z - anchorPos.z;
+                        const float driftSq = adx * adx + ady * ady + adz * adz;
+                        if (driftSq > 200.0f * 200.0f) {
+                            input.worldCenter = anchorPos;
+                            ++m_passSkinnedAnchorFixes;
+                        }
+                    }
+                    // Ensure armor/clothing sub-parts (gloves, boots, pauldrons, cuirass) project at full-actor scale.
+                    input.worldRadius = std::max(input.worldRadius, 68.0f * worldScale);
+                }
+
                 demand = ComputeDemandEstimate(camera, input, m_config.safetyMultiplier);
+
+                // Close-up NPCs in front of the camera (dialogue, carriage driver, followers within ~3.5m)
+                // should always present crisp full-res armor/clothing/hands/skin.
+                if (skin && demand.inFront && demand.surfaceDistance <= 260.0f) {
+                    demand.requiredPixels = std::max(demand.requiredPixels, 4096.0f);
+                    demand.priority = std::max(demand.priority, 10000.0f);
+                }
             }
         }
 
@@ -567,7 +653,7 @@ namespace stt::skse
                 logger::info(
                     "[SceneScanner] Pass #{} diag: pos=({:.0f},{:.0f},{:.0f}) fwd=({:.2f},{:.2f},{:.2f}) ray={} dotCol=({:.2f},{:.2f},{:.2f}) | "
                     "fTop={:.3f} fNear={:.2f} worldFOV={:.1f} -> vFov={:.1f}deg screen={:.0f}x{:.0f} | "
-                    "nodes={} geoms={} instanced={} zeroBound={} texelHits={} submits={} | "
+                    "nodes={} geoms={} instanced={} skinned={} (anchorFix={}) zeroBound={} texelHits={} submits={} | "
                     "seen={}/{} (mip0={} mip1={} mip2={} mip3+={} pinned={} unseen={})",
                     m_completedPasses,
                     camera.position.x,
@@ -589,6 +675,8 @@ namespace stt::skse
                     m_passNodes,
                     m_passGeoms,
                     m_passInstancedGeoms,
+                    m_passSkinnedGeoms,
+                    m_passSkinnedAnchorFixes,
                     m_passZeroBounds,
                     m_passTexelHits,
                     m_passTexSubmits,

@@ -1960,6 +1960,30 @@ namespace stt
                 ptr->targetMip = ptr->minAllowedMip;
                 ptr->lastNeededHighTime = m_elapsedSeconds;
             }
+        } else {
+            // Drop any queued full-res promotion reads left over from F10 PAUSED mode so we don't
+            // finish hundreds of unneeded reads only to immediately evict them again.
+            std::vector<std::uint64_t> cancelledIds;
+            {
+                std::scoped_lock wl(m_workerMutex);
+                auto it = m_readQueue.begin();
+                while (it != m_readQueue.end()) {
+                    if (!it->verifyHeaderOnly) {
+                        cancelledIds.push_back(it->entryId);
+                        it = m_readQueue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (!cancelledIds.empty()) {
+                std::scoped_lock lk(m_entriesMutex);
+                for (std::uint64_t id : cancelledIds) {
+                    if (const auto eit = m_entries.find(id); eit != m_entries.end()) {
+                        eit->second->readInFlight = false;
+                    }
+                }
+            }
         }
     }
 
