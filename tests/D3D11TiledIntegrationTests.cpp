@@ -1006,6 +1006,40 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             REQUIRE(reader->readMipsCalls.load() >= 1);
             REQUIRE(reader->readMipsCalls.load() <= 3);
+            // After 3 ReadMips failures, ddsVerifyFailed must be true and ddsVerified must be cleared
+            // so the texture can never be evicted further down to a permanently stranded coarse state.
+            const auto failedDiag = manager.GetTextureDiagInfo(tex.Get());
+            REQUIRE(failedDiag.has_value());
+            REQUIRE(failedDiag->ddsVerifyFailed);
+            REQUIRE_FALSE(failedDiag->ddsVerified);
+
+            // Rebinding a coarse texture to an excluded path (e.g. sky/interface) must still verify
+            // and reset pathGeneration/failure state rather than stranding it coarse forever.
+            manager.SetStreamingEnabled(true);
+            manager.BindTexturePath(tex.Get(), "textures\\sky\\skystars_excluded.dds");
+            const auto reboundDiag = manager.GetTextureDiagInfo(tex.Get());
+            REQUIRE(reboundDiag.has_value());
+            REQUIRE(reboundDiag->excluded);
+            REQUIRE_FALSE(reboundDiag->ddsVerified);
+            REQUIRE_FALSE(reboundDiag->ddsVerifyFailed);
+
+            // Verify SetIoPaused(true) halts worker execution until unpaused.
+            const int prevHeaderCalls = reader->readHeaderCalls.load();
+            manager.SetIoPaused(true);
+            for (int i = 0; i < 10; ++i) {
+                manager.TickRenderThread(0.016);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            REQUIRE(reader->readHeaderCalls.load() == prevHeaderCalls);
+
+            // Unpause I/O -> rebound excluded coarse texture must now re-verify!
+            manager.SetIoPaused(false);
+            for (int i = 0; i < 30 && reader->readHeaderCalls.load() == prevHeaderCalls; ++i) {
+                manager.TickRenderThread(0.016);
+                ctx110->Flush();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            REQUIRE(reader->readHeaderCalls.load() == prevHeaderCalls + 1);
 
             tex.Reset();
             ctx110->ClearState();

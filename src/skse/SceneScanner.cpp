@@ -136,6 +136,7 @@ namespace stt::skse
     void SceneScanner::Reset()
     {
         m_stack.clear();
+        m_visitedThisPass.clear();
         m_texelFactorCache.clear();
         m_passNodes = 0;
         m_passGeoms = 0;
@@ -230,6 +231,7 @@ namespace stt::skse
     void SceneScanner::BeginNewPass()
     {
         m_stack.clear();
+        m_visitedThisPass.clear();
         m_passNodes = 0;
         m_passGeoms = 0;
         m_passZeroBounds = 0;
@@ -261,11 +263,12 @@ namespace stt::skse
             ++m_passPortalRoots;
             // Some BSPortalGraph rooms/shared nodes may have kHidden set on the room container while
             // Skyrim's ShadowSceneNode::OnVisible traverses them directly; expand their children if so.
+            // Note: NiNode::GetChildren() is a sparse NiTObjectArray where size() counts non-null entries
+            // and holes shift live children past size(). Always use range-for (0..capacity) with null checks.
             if (root->GetAppCulled()) {
                 if (auto* node = root->AsNode()) {
-                    const auto& children = node->GetChildren();
-                    for (std::uint16_t i = 0; i < children.size(); ++i) {
-                        if (auto* child = children[i].get()) {
+                    for (const auto& childPtr : node->GetChildren()) {
+                        if (auto* child = childPtr.get()) {
                             m_stack.emplace_back(child);
                         }
                     }
@@ -308,41 +311,45 @@ namespace stt::skse
         }
         // Also inspect ShadowSceneNode::portalGraph if attached beneath WorldRootNode (covers any cell).
         if (worldRoot) {
-            const auto& rootChildren = worldRoot->GetChildren();
-            for (std::uint16_t i = 0; i < rootChildren.size(); ++i) {
-                if (auto* child = rootChildren[i].get()) {
+            for (const auto& childPtr : worldRoot->GetChildren()) {
+                if (auto* child = childPtr.get()) {
                     if (auto* ssn = netimmerse_cast<RE::ShadowSceneNode*>(child)) {
                         scanPortalGraph(ssn->GetRuntimeData().portalGraph);
                     }
                 }
             }
         }
-        // Safety net for interior cells: catch any visible placed reference (doors, walls, bookshelves, clutter)
-        // whose 3D lives under a culled roombound/multibound container or detached cell node not reached above.
+        // Safety net for interior cells: snapshot active references (both dynamic references and persistent
+        // objectList) under the cell spinlock with zero virtual calls, then enqueue their visible 3D roots.
+        // Per-pass m_visitedThisPass deduplication in Step() prevents double-visiting already-traversed nodes.
         if (auto* tes = RE::TES::GetSingleton(); tes && tes->interiorCell && tes->interiorCell->IsAttached()) {
-            tes->interiorCell->ForEachReference([&](RE::TESObjectREFR* ref) {
-                if (!ref || ref->IsDeleted() || ref->IsDisabled()) {
-                    return RE::BSContainer::ForEachResult::kContinue;
+            std::vector<RE::NiPointer<RE::TESObjectREFR>> interiorRefs;
+            {
+                auto& cellRd = tes->interiorCell->GetRuntimeData();
+                RE::BSSpinLockGuard lk(cellRd.spinLock);
+                interiorRefs.reserve(cellRd.references.size() + cellRd.objectList.size());
+                for (const auto& ref : cellRd.references) {
+                    if (ref && !ref->IsDeleted() && !ref->IsDisabled()) {
+                        interiorRefs.push_back(ref);
+                    }
                 }
+                for (auto* ref : cellRd.objectList) {
+                    if (ref && !ref->IsDeleted() && !ref->IsDisabled()) {
+                        interiorRefs.emplace_back(ref);
+                    }
+                }
+            }
+            for (const auto& ref : interiorRefs) {
                 auto* obj3d = ref->Get3D();
                 if (!obj3d || obj3d->GetAppCulled()) {
-                    return RE::BSContainer::ForEachResult::kContinue;
+                    continue;
                 }
-                if (auto* node = obj3d->AsNode(); node && node->GetChildren().empty()) {
-                    return RE::BSContainer::ForEachResult::kContinue;
-                }
-                if (worldRoot && !worldRoot->GetAppCulled() && IsReachableFrom(obj3d, worldRoot)) {
-                    return RE::BSContainer::ForEachResult::kContinue;
-                }
-                for (auto* extra : addedExtraRoots) {
-                    if (IsReachableFrom(obj3d, extra)) {
-                        return RE::BSContainer::ForEachResult::kContinue;
-                    }
+                if (auto* node = obj3d->AsNode(); node && node->GetChildren().size() == 0) {
+                    continue;
                 }
                 m_stack.emplace_back(obj3d);
                 ++m_passInteriorRefs;
-                return RE::BSContainer::ForEachResult::kContinue;
-            });
+            }
         }
 
         // Explicitly prioritize active high-process NPCs (carriage drivers, followers, merchants, combatants)
@@ -374,12 +381,12 @@ namespace stt::skse
     void SceneScanner::ScanInventoryPreviews(TiledTextureManager& manager)
     {
         CameraView dummyCam{};
-        std::vector<RE::NiAVObject*> localStack;
+        std::vector<RE::NiPointer<RE::NiAVObject>> localStack;
         if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
             const auto& rd = inv3d->GetRuntimeData();
             for (const auto& model : rd.loadedModels) {
                 if (model.spModel) {
-                    localStack.push_back(model.spModel.get());
+                    localStack.emplace_back(model.spModel.get());
                 }
             }
         }
@@ -387,7 +394,7 @@ namespace stt::skse
             RE::BSSpinLockGuard lk(ui3d->lock);
             for (const auto& menuObj : ui3d->menuObjects) {
                 if (menuObj) {
-                    localStack.push_back(menuObj.get());
+                    localStack.emplace_back(menuObj.get());
                 }
             }
         }
@@ -395,16 +402,15 @@ namespace stt::skse
             return;
         }
         while (!localStack.empty()) {
-            auto* obj = localStack.back();
+            auto obj = std::move(localStack.back());
             localStack.pop_back();
             if (!obj) continue;
             if (auto* geom = obj->AsGeometry()) {
                 ProcessGeometry(geom, dummyCam, manager, true);
             } else if (auto* node = obj->AsNode()) {
-                const auto& children = node->GetChildren();
-                for (std::uint16_t i = 0; i < children.size(); ++i) {
-                    if (auto* child = children[i].get()) {
-                        localStack.push_back(child);
+                for (const auto& childPtr : node->GetChildren()) {
+                    if (auto* child = childPtr.get()) {
+                        localStack.emplace_back(child);
                     }
                 }
             }
@@ -498,7 +504,9 @@ namespace stt::skse
             }
         }
 
-        m_texelFactorCache.emplace(shapeData, factor);
+        if (factor > 0.0f) {
+            m_texelFactorCache.emplace(shapeData, factor);
+        }
         return factor;
     }
 
@@ -539,23 +547,44 @@ namespace stt::skse
             demand.inFront = true;
         } else {
             const float worldScale = std::max(0.01f, std::isfinite(geom->world.scale) ? geom->world.scale : 1.0f);
-            const float localTexelFactor = GetOrComputeTexelFactor(geom);
+            float localTexelFactor = GetOrComputeTexelFactor(geom);
             if (localTexelFactor > 0.0f) {
+                // Incorporate material UV tiling scale (BSShaderMaterial::texCoordScale[0]) so tiled
+                // walls/floors with UV scale > 1 demand proportionally sharper mips.
+                if (auto* sp = geom->GetGeometryRuntimeData().shaderProperty.get(); sp && sp->material) {
+                    const auto& uvScale = sp->material->texCoordScale[0];
+                    if (std::isfinite(uvScale.x) && std::isfinite(uvScale.y)) {
+                        const float maxUvScale = std::max(std::fabs(uvScale.x), std::fabs(uvScale.y));
+                        if (maxUvScale > 0.01f) {
+                            localTexelFactor *= std::clamp(maxUvScale, 0.25f, 32.0f);
+                        }
+                    }
+                }
                 ++m_passTexelHits;
             }
 
             // Instanced clusters (all Skyrim grass via BSMultiStreamInstanceTriShape) sit at world origin (0,0,0)
             // with zero/local worldBound while their real world-space clusters live in instanceGroups (BSMultiBoundAABB).
-            // Evaluate demand against the closest / highest-demand active InstanceGroup so nearby grass streams full-res!
+            // Prefer visible active InstanceGroups first; fall back to all populated groups if none flagged yet.
             bool usedInstanceGroups = false;
             if (geom->GetType() == RE::BSGeometry::Type::kMultiStreamInstanceTriShape) {
                 auto* multi = static_cast<RE::BSMultiStreamInstanceTriShape*>(geom);
                 const auto& mrd = multi->GetMultiStreamTrishapeRuntimeData();
                 if (!mrd.instanceGroups.empty()) {
+                    bool anyVisible = false;
+                    for (auto* grp : mrd.instanceGroups) {
+                        if (grp && grp->instanceCount > 0u && grp->isVisible) {
+                            anyVisible = true;
+                            break;
+                        }
+                    }
                     DemandEstimate best{};
                     bool foundAny = false;
                     for (auto* grp : mrd.instanceGroups) {
                         if (!grp || grp->instanceCount == 0u) {
+                            continue;
+                        }
+                        if (anyVisible && !grp->isVisible) {
                             continue;
                         }
                         if (!std::isfinite(grp->center.x) || !std::isfinite(grp->center.y) || !std::isfinite(grp->center.z)) {
@@ -713,18 +742,22 @@ namespace stt::skse
             if (!obj || obj->GetAppCulled()) {
                 continue;
             }
+            if (!m_visitedThisPass.insert(obj.get()).second) {
+                continue;
+            }
             ++m_passNodes;
 
             if (auto* geom = obj->AsGeometry()) {
                 ProcessGeometry(geom, camera, manager, false);
             } else if (auto* node = obj->AsNode()) {
-                const auto& children = node->GetChildren();
-                for (std::uint16_t i = 0; i < children.size(); ++i) {
-                    if (auto* child = children[i].get()) {
+                // NiTObjectArray::size() counts occupied slots only; range-for iterates 0..capacity
+                // so null holes left by detached children never truncate live subtrees.
+                for (const auto& childPtr : node->GetChildren()) {
+                    if (auto* child = childPtr.get()) {
                         if (child->GetAppCulled()) {
                             continue;
                         }
-                        if (auto* childNode = child->AsNode(); childNode && childNode->GetChildren().empty()) {
+                        if (auto* childNode = child->AsNode(); childNode && childNode->GetChildren().size() == 0) {
                             continue;
                         }
                         m_stack.emplace_back(child);
@@ -797,5 +830,111 @@ namespace stt::skse
 
         m_lastStepMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
+    }
+
+    void SceneScanner::LogCrosshairDiagnostic(TiledTextureManager& manager) const
+    {
+        auto* pick = RE::CrosshairPickData::GetSingleton();
+        if (!pick) {
+            return;
+        }
+        auto refPtr = pick->GetActiveTarget().get();
+        if (!refPtr) {
+            logger::info("[SceneScanner] Crosshair diag: no active target");
+            return;
+        }
+        auto* cell = refPtr->GetParentCell();
+        const auto pos = refPtr->GetPosition();
+        auto* root3d = refPtr->Get3D();
+        logger::info(
+            "[SceneScanner] Crosshair diag: ref={:#010x} '{}' cell={:#010x} pos=({:.0f},{:.0f},{:.0f}) has3D={} culled={}",
+            refPtr->GetFormID(),
+            refPtr->GetName() ? refPtr->GetName() : "",
+            cell ? cell->GetFormID() : 0u,
+            pos.x,
+            pos.y,
+            pos.z,
+            root3d != nullptr,
+            root3d ? root3d->GetAppCulled() : false);
+
+        if (!root3d) {
+            return;
+        }
+
+        std::vector<RE::NiPointer<RE::NiAVObject>> stack;
+        stack.emplace_back(root3d);
+        std::unordered_set<const void*> loggedTextures;
+        std::uint32_t loggedCount = 0;
+
+        auto inspectTex = [&](RE::NiSourceTexture* src, const char* slot) {
+            if (!src || !src->rendererTexture || !src->rendererTexture->texture || loggedCount >= 6u) {
+                return;
+            }
+            auto* tex2d = reinterpret_cast<ID3D11Texture2D*>(src->rendererTexture->texture);
+            if (!loggedTextures.insert(tex2d).second) {
+                return;
+            }
+            bool srvMatchesTex = true;
+            if (auto* srv = reinterpret_cast<ID3D11ShaderResourceView*>(src->rendererTexture->resourceView)) {
+                Microsoft::WRL::ComPtr<ID3D11Resource> res;
+                srv->GetResource(&res);
+                srvMatchesTex = (res.Get() == static_cast<ID3D11Resource*>(tex2d));
+            }
+            const auto diag = manager.GetTextureDiagInfo(tex2d);
+            if (diag) {
+                logger::info(
+                    "[SceneScanner]   tex[{}] '{}' srvMatch={} | id={} {}x{} mappedMip={} targetMip={} minLod={:.2f} reqPx={:.0f} seen={} init={} ver={} fail={} excl={} inFlight={}",
+                    slot,
+                    src->name.empty() ? diag->ddsPath.c_str() : src->name.c_str(),
+                    srvMatchesTex,
+                    diag->entryId,
+                    diag->width,
+                    diag->height,
+                    diag->mappedTopMip,
+                    diag->targetMip,
+                    diag->currentMinLod,
+                    diag->passMaxRequiredPx,
+                    diag->seenThisPass,
+                    diag->initializedOnGpu,
+                    diag->ddsVerified,
+                    diag->ddsVerifyFailed,
+                    diag->excluded,
+                    diag->readInFlight);
+            } else {
+                logger::info(
+                    "[SceneScanner]   tex[{}] '{}' srvMatch={} | NOT tracked by TiledTextureManager (ptr={:p})",
+                    slot,
+                    src->name.c_str(),
+                    srvMatchesTex,
+                    static_cast<const void*>(tex2d));
+            }
+            ++loggedCount;
+        };
+
+        while (!stack.empty() && loggedCount < 6u) {
+            auto obj = std::move(stack.back());
+            stack.pop_back();
+            if (!obj) {
+                continue;
+            }
+            if (auto* geom = obj->AsGeometry()) {
+                if (auto* sp = geom->GetGeometryRuntimeData().shaderProperty.get(); sp && sp->material) {
+                    if (sp->material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
+                        auto* lmat = static_cast<RE::BSLightingShaderMaterialBase*>(sp->material);
+                        inspectTex(lmat->diffuseTexture.get(), "diffuse");
+                        inspectTex(lmat->normalTexture.get(), "normal");
+                    } else if (sp->material->GetType() == RE::BSShaderMaterial::Type::kEffect) {
+                        auto* emat = static_cast<RE::BSEffectShaderMaterial*>(sp->material);
+                        inspectTex(emat->sourceTexture.get(), "effect");
+                    }
+                }
+            } else if (auto* node = obj->AsNode()) {
+                for (const auto& childPtr : node->GetChildren()) {
+                    if (auto* child = childPtr.get()) {
+                        stack.emplace_back(child);
+                    }
+                }
+            }
+        }
     }
 }

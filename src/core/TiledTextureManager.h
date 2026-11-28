@@ -43,6 +43,25 @@ namespace stt
         std::uint32_t targetMip3Plus = 0;
     };
 
+    struct TextureDiagInfo
+    {
+        std::uint64_t entryId = 0;
+        std::string ddsPath;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t mappedTopMip = 0;
+        std::uint32_t targetMip = 0;
+        std::uint32_t alwaysResidentMip = 0;
+        float currentMinLod = 0.0f;
+        float passMaxRequiredPx = 0.0f;
+        bool initializedOnGpu = false;
+        bool ddsVerified = false;
+        bool ddsVerifyFailed = false;
+        bool excluded = false;
+        bool seenThisPass = false;
+        bool readInFlight = false;
+    };
+
     struct StreamerTelemetry
     {
         bool tiledResourcesSupported = false;
@@ -147,8 +166,8 @@ namespace stt
         // Enable in Skyrim so CreateTexture2D on any thread can never race with rendering.
         void SetDeferAllGpuInits(bool defer) noexcept { m_deferAllGpuInits.store(defer, std::memory_order_release); }
 
-        // Pauses dispatching new background DDS reads (e.g. during Skyrim loading screens).
-        void SetIoPaused(bool paused) noexcept { m_ioPaused.store(paused, std::memory_order_release); }
+        // Pauses dispatching and popping background DDS reads (e.g. during Skyrim loading screens).
+        void SetIoPaused(bool paused) noexcept;
         [[nodiscard]] bool IsIoPaused() const noexcept { return m_ioPaused.load(std::memory_order_relaxed); }
 
         // Gates operations on already-live textures (ApplyCompletedReads, AdvanceMinLodFades,
@@ -167,6 +186,7 @@ namespace stt
         [[nodiscard]] StreamerTelemetry GetTelemetry() const;
         [[nodiscard]] std::optional<float> GetTextureCurrentMinLod(ID3D11Texture2D* texture) const;
         [[nodiscard]] std::optional<std::uint32_t> GetTextureMappedTopMip(ID3D11Texture2D* texture) const;
+        [[nodiscard]] std::optional<TextureDiagInfo> GetTextureDiagInfo(ID3D11Texture2D* texture) const;
 
         // Marks the current thread as the render thread (used by Initialize and hooks).
         void SetRenderThreadId(std::uint32_t threadId) noexcept { m_renderThreadId.store(threadId, std::memory_order_relaxed); }
@@ -207,6 +227,7 @@ namespace stt
         struct ReadRequest
         {
             std::uint64_t entryId = 0;
+            std::uint32_t pathGeneration = 0;
             std::string ddsPath;
             DDSHeaderInfo ddsHeader;
             std::uint32_t firstMip = 0;
@@ -222,6 +243,7 @@ namespace stt
         struct CompletedRead
         {
             std::uint64_t entryId = 0;
+            std::uint32_t pathGeneration = 0;
             bool headerVerifyOnly = false;
             bool success = false;
             std::uint32_t firstMip = 0;
@@ -239,6 +261,7 @@ namespace stt
             Microsoft::WRL::ComPtr<ID3D11Texture2D> textureRef; // Strong ref eliminates off-thread UAF; released on render thread when refcount drops to 1
             std::atomic<bool> destroyed{ false };
             bool releasedByOwner = false;
+            bool initAbandoned = false;
 
             std::uint32_t width = 0;
             std::uint32_t height = 0;
@@ -261,6 +284,7 @@ namespace stt
             bool initializedOnGpu = false;
 
             std::string ddsPath;
+            std::uint32_t pathGeneration = 0;
             bool excluded = false;
             bool ddsVerifyRequested = false;
             bool ddsVerified = false;
@@ -290,9 +314,18 @@ namespace stt
             std::uint32_t alwaysResidentMip) const noexcept;
 
         bool InitializeEntryOnGpu(TiledTextureEntry& entry, const PendingInit& init);
-        bool MapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, TileAllocation& allocation, bool noOverwrite = false);
-        bool MapPackedTail(TiledTextureEntry& entry, TileAllocation& allocation, bool noOverwrite = false);
-        void UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
+        bool MapStandardMip(
+            TiledTextureEntry& entry,
+            std::uint32_t mipIndex,
+            TileAllocation& allocation,
+            bool noOverwrite = false,
+            bool* outAnySpanMapped = nullptr);
+        bool MapPackedTail(
+            TiledTextureEntry& entry,
+            TileAllocation& allocation,
+            bool noOverwrite = false,
+            bool* outAnySpanMapped = nullptr);
+        bool UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
         bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
         bool EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId);
         bool EnsureCompactScratchBuffer(std::uint32_t neededTiles);
@@ -367,6 +400,7 @@ namespace stt
         std::deque<GpuFrameFence> m_gpuFences;
         std::vector<Microsoft::WRL::ComPtr<ID3D11Query>> m_freeGpuQueries;
         double m_elapsedSeconds = 0.0;
+        std::atomic<double> m_elapsedSecondsAtomic{ 0.0 };
         Microsoft::WRL::ComPtr<ID3D11Buffer> m_compactScratchBuffer;
         std::uint32_t m_compactScratchTiles = 0;
         std::uint64_t m_lastCompactionFrame = 0;

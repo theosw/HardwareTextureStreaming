@@ -61,7 +61,7 @@ namespace stt::skse
             ID3D11DeviceContext**);
 
         D3D11CreateDeviceAndSwapChainFn g_origD3D11CreateDeviceAndSwapChain = nullptr;
-        CreateTexture2DFn g_origCreateTexture2D = nullptr;
+        std::atomic<CreateTexture2DFn> g_origCreateTexture2D{ nullptr };
 
         using RendererBeginFn = void (*)(RE::BSGraphics::Renderer*, std::uint32_t);
         using RendererEndFn = void (*)(RE::BSGraphics::Renderer*);
@@ -80,21 +80,24 @@ namespace stt::skse
             RE::SendHUDMessage::ShowHUDMessage(message.c_str(), nullptr, true);
         }
 
-        bool PatchVTableSlot(void* instance, std::size_t index, void* replacement, void** outOriginal)
+        template <typename Fn>
+        bool PatchVTableSlotAtomic(void* instance, std::size_t index, Fn replacement, std::atomic<Fn>& outOriginal)
         {
-            if (!instance || !replacement || !outOriginal) {
+            if (!instance || !replacement) {
                 return false;
             }
             auto** vtable = *reinterpret_cast<void***>(instance);
-            if (!vtable) {
+            if (!vtable || !vtable[index]) {
                 return false;
             }
             DWORD oldProtect = 0;
             if (!::VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
                 return false;
             }
-            *outOriginal = vtable[index];
-            vtable[index] = replacement;
+            // Publish original pointer with release semantics BEFORE overwriting the vtable slot
+            // so concurrent callers entering the hook never observe a null original pointer.
+            outOriginal.store(reinterpret_cast<Fn>(vtable[index]), std::memory_order_release);
+            ::InterlockedExchangePointer(&vtable[index], reinterpret_cast<void*>(replacement));
             ::VirtualProtect(&vtable[index], sizeof(void*), oldProtect, &oldProtect);
             return true;
         }
@@ -107,12 +110,16 @@ namespace stt::skse
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D)
         {
+            const auto origFn = g_origCreateTexture2D.load(std::memory_order_acquire);
+            if (!origFn) {
+                return E_FAIL;
+            }
             std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
             if (!frameLock.try_lock_for(std::chrono::milliseconds(25))) {
                 g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
                 return E_PENDING;
             }
-            return g_origCreateTexture2D(device, desc, initialData, ppTexture2D);
+            return origFn(device, desc, initialData, ppTexture2D);
         }
 
         HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(
@@ -121,6 +128,7 @@ namespace stt::skse
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D)
         {
+            const auto origFn = g_origCreateTexture2D.load(std::memory_order_acquire);
             // M5: Only intercept textures created on our attached Skyrim D3D11 device.
             // H4: Decline new tiled creations while unfocused or in Alt-Tab cooldown.
             if (device == g_attachedDevice.load(std::memory_order_acquire) &&
@@ -137,13 +145,19 @@ namespace stt::skse
                     return S_OK;
                 }
             }
-            return g_origCreateTexture2D(device, desc, initialData, ppTexture2D);
+            return origFn ? origFn(device, desc, initialData, ppTexture2D) : E_FAIL;
         }
 
         void AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context)
         {
             std::scoped_lock lk(g_attachMutex);
             if (g_deviceAttached || !device || !context) {
+                return;
+            }
+            if (!g_rendererBeginHooked) {
+                logger::error("[D3D11Hooks] BSGraphics::Renderer::Begin hook inactive; refusing to enable deferred tiled creations");
+                g_acceptTiledCreations.store(false, std::memory_order_release);
+                g_deviceAttached = true;
                 return;
             }
 
@@ -164,9 +178,7 @@ namespace stt::skse
 
             // Hook ID3D11Device::CreateTexture2D (vtable slot 5).
             g_attachedDevice.store(device, std::memory_order_release);
-            void* origPtr = nullptr;
-            if (PatchVTableSlot(device, 5, reinterpret_cast<void*>(&hk_CreateTexture2D), &origPtr) && origPtr) {
-                g_origCreateTexture2D = reinterpret_cast<CreateTexture2DFn>(origPtr);
+            if (PatchVTableSlotAtomic(device, 5, &hk_CreateTexture2D, g_origCreateTexture2D)) {
                 logger::info("[D3D11Hooks] Hooked ID3D11Device::CreateTexture2D (vtable slot 5)");
             } else {
                 g_attachedDevice.store(nullptr, std::memory_order_release);
@@ -253,6 +265,7 @@ namespace stt::skse
                     t.trackedTextures);
                 logger::info("[Hotkey] {}", toast);
                 g_scanner.RequestDiagnosticLog();
+                g_scanner.LogCrosshairDiagnostic(g_manager);
                 ShowToast(toast);
             }
 
@@ -264,6 +277,7 @@ namespace stt::skse
                     : std::string("TiledTextures: Streaming PAUSED (Full-Res)");
                 logger::info("[Hotkey] {}", toast);
                 g_scanner.RequestDiagnosticLog();
+                g_scanner.LogCrosshairDiagnostic(g_manager);
                 ShowToast(toast);
             }
 
@@ -575,6 +589,7 @@ namespace stt::skse
         if (!g_config.enabled) {
             return;
         }
+        InstallRendererFrameHooks();
         if (!g_deviceAttached) {
             if (auto* rd = RE::BSGraphics::Renderer::GetRendererDataSingleton()) {
                 auto* dev = reinterpret_cast<ID3D11Device*>(rd->forwarder);
@@ -585,7 +600,6 @@ namespace stt::skse
                 }
             }
         }
-        InstallRendererFrameHooks();
     }
 
     void OnGameStateReset()

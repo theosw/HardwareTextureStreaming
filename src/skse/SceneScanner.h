@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stt::skse
@@ -25,6 +26,9 @@ namespace stt::skse
 
         // Requests one detailed diagnostic log line on completion of the next scan pass.
         void RequestDiagnosticLog() noexcept { m_diagLogPending = true; }
+
+        // Logs the currently aimed crosshair reference's textures and TiledTextureManager residency state.
+        void LogCrosshairDiagnostic(TiledTextureManager& manager) const;
 
         [[nodiscard]] std::uint64_t CompletedPasses() const noexcept { return m_completedPasses; }
         [[nodiscard]] double LastStepMs() const noexcept { return m_lastStepMs; }
@@ -60,6 +64,7 @@ namespace stt::skse
 
         Config m_config{};
         std::vector<RE::NiPointer<RE::NiAVObject>> m_stack;
+        std::unordered_set<const RE::NiAVObject*> m_visitedThisPass;
         std::unordered_map<const void*, float> m_texelFactorCache; // BSGraphics::TriShape* -> localTexelFactor
         std::uint64_t m_completedPasses = 0;
         double m_lastStepMs = 0.0;
