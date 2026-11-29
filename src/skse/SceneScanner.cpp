@@ -384,45 +384,49 @@ namespace stt::skse
             return;
         }
 
+        // Synchronous single-frame main-thread traversal: use raw pointers (NEVER NiPointer)
+        // because engine-owned singletons like UI3DSceneManager::shadowSceneNode and BookMenu::pageTexture
+        // are raw non-refcounted pointers (refCount == 0), so wrapping them in NiPointer would
+        // IncRefCount (0 -> 1) and then DecRefCount (1 -> 0 -> DeleteThis())!
         CameraView dummyCam{};
-        std::vector<RE::NiPointer<RE::NiAVObject>> localStack;
-        RE::NiPointer<RE::NiSourceTexture> bookPageTex;
+        std::vector<RE::NiAVObject*> localStack;
+        RE::NiSourceTexture* bookPageTex = nullptr;
 
         if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
             const auto& rd = inv3d->GetRuntimeData();
             for (const auto& model : rd.loadedModels) {
                 if (model.spModel) {
-                    localStack.emplace_back(model.spModel.get());
+                    localStack.push_back(model.spModel.get());
                 }
             }
-            if (inv3d->tempRef) {
+            if (!rd.loadedModels.empty() && inv3d->tempRef) {
                 if (auto* temp3d = inv3d->tempRef->Get3D()) {
-                    localStack.emplace_back(temp3d);
+                    localStack.push_back(temp3d);
                 }
             }
         }
         if (auto* ui3d = RE::UI3DSceneManager::GetSingleton()) {
             RE::BSSpinLockGuard lk(ui3d->lock);
             if (ui3d->shadowSceneNode) {
-                localStack.emplace_back(ui3d->shadowSceneNode);
+                localStack.push_back(ui3d->shadowSceneNode);
             }
             for (const auto& menuObj : ui3d->menuObjects) {
                 if (menuObj) {
-                    localStack.emplace_back(menuObj.get());
+                    localStack.push_back(menuObj.get());
                 }
             }
         }
-        if (auto* ui = RE::UI::GetSingleton()) {
+        if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
             if (auto bookMenu = ui->GetMenu<RE::BookMenu>(RE::BookMenu::MENU_NAME)) {
                 const auto& brd = bookMenu->GetRuntimeData();
                 if (brd.bookModel) {
-                    localStack.emplace_back(brd.bookModel.get());
+                    localStack.push_back(brd.bookModel.get());
                 }
                 if (brd.pageTextGeo) {
-                    localStack.emplace_back(brd.pageTextGeo.get());
+                    localStack.push_back(brd.pageTextGeo.get());
                 }
                 if (brd.pageTexture) {
-                    bookPageTex.reset(brd.pageTexture);
+                    bookPageTex = brd.pageTexture;
                 }
             }
         }
@@ -432,7 +436,7 @@ namespace stt::skse
             bookDemand.requiredPixels = 16384.0f;
             bookDemand.priority = 1e7f;
             bookDemand.inFront = true;
-            if (SubmitSourceTexture(bookPageTex.get(), bookDemand, manager, true)) {
+            if (SubmitSourceTexture(bookPageTex, bookDemand, manager, true)) {
                 ++m_passTexSubmits;
             }
         }
@@ -443,9 +447,9 @@ namespace stt::skse
 
         std::unordered_set<const RE::NiAVObject*> visitedPreview;
         while (!localStack.empty()) {
-            auto obj = std::move(localStack.back());
+            RE::NiAVObject* obj = localStack.back();
             localStack.pop_back();
-            if (!obj || !visitedPreview.insert(obj.get()).second) {
+            if (!obj || !visitedPreview.insert(obj).second) {
                 continue;
             }
             if (auto* geom = obj->AsGeometry()) {
@@ -453,7 +457,7 @@ namespace stt::skse
             } else if (auto* node = obj->AsNode()) {
                 for (const auto& childPtr : node->GetChildren()) {
                     if (auto* child = childPtr.get()) {
-                        localStack.emplace_back(child);
+                        localStack.push_back(child);
                     }
                 }
             }
