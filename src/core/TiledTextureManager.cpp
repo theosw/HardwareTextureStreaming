@@ -137,16 +137,21 @@ namespace stt
         m_tiledTier = opts1.TiledResourcesTier;
         m_supported = true;
 
-        // Auto-size tile pool budget from adapter dedicated VRAM when poolBudgetMB == 0.
-        std::uint32_t budgetMB = m_config.poolBudgetMB;
-        if (budgetMB == 0) {
-            std::uint64_t dedicatedVram = 0;
+        // Auto-size tile pool budget from adapter dedicated VRAM when poolBudgetMB == 0,
+        // and retain IDXGIAdapter3 + adapter LUID for live DXGI/D3DKMT VRAM-reserve monitoring.
+        m_dxgiAdapter3.Reset();
+        m_hasAdapterLuid = false;
+        std::uint64_t dedicatedVram = 0;
+        {
             Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
             Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
             if (SUCCEEDED(m_device2->QueryInterface(IID_PPV_ARGS(&dxgiDev))) &&
                 SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+                (void)adapter.As(&m_dxgiAdapter3);
                 DXGI_ADAPTER_DESC desc{};
                 if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                    m_adapterLuid = desc.AdapterLuid;
+                    m_hasAdapterLuid = true;
                     if (const auto kmt = gpu_memory::QueryDedicatedVram(desc.AdapterLuid); kmt && kmt->adapterLimit > 0) {
                         dedicatedVram = kmt->adapterLimit;
                     } else {
@@ -154,6 +159,9 @@ namespace stt
                     }
                 }
             }
+        }
+        std::uint32_t budgetMB = m_config.poolBudgetMB;
+        if (budgetMB == 0) {
             budgetMB = ComputeAutoPoolBudgetMB(dedicatedVram);
         }
 
@@ -161,6 +169,9 @@ namespace stt
         m_cachedPoolBudgetTiles.store(m_tilePool.GetStats().budgetTiles, std::memory_order_relaxed);
         m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
         m_reservedInitTiles = 0;
+        m_lastVramPollElapsed = -10.0;
+        m_vramReserveEngaged.store(m_config.vramReserveMB == 0, std::memory_order_release);
+        UpdateVramReserveState(/*forceQuery=*/true);
 
         // Start background DDS reader worker pool (disabled in CompatibilityProbeOnly mode).
         const std::uint32_t numWorkers = m_config.compatibilityProbeOnly
@@ -229,6 +240,12 @@ namespace stt
             m_tilePool.Reset();
             m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
             m_cachedPoolBudgetTiles.store(0, std::memory_order_relaxed);
+            m_dxgiAdapter3.Reset();
+            m_hasAdapterLuid = false;
+            m_lastVramSnapshot = {};
+            m_lastVramPollElapsed = -10.0;
+            m_vramReserveEngaged.store(true, std::memory_order_release);
+            m_lastPassPinnedCount.store(0, std::memory_order_relaxed);
             m_context2.Reset();
             m_device2.Reset();
         }
@@ -333,7 +350,8 @@ namespace stt
         const D3D11_SUBRESOURCE_DATA* initialData,
         ID3D11Texture2D** ppTexture2D,
         std::string_view knownDdsPath,
-        const DDSHeaderInfo* knownDdsHeader)
+        const DDSHeaderInfo* knownDdsHeader,
+        bool forceInitialFullRes)
     {
         if (!originalCreateTexture2D || !device || !desc || !initialData || !ppTexture2D) {
             return false;
@@ -406,9 +424,11 @@ namespace stt
             entry->standardMips[m].tiling = tilings[m];
         }
         bool probeOnly = false;
+        std::uint32_t vramReserveMB = 0;
         {
             std::scoped_lock cfgLk(m_entriesMutex);
             probeOnly = m_config.compatibilityProbeOnly;
+            vramReserveMB = m_config.vramReserveMB;
             entry->alwaysResidentMip = ComputeAlwaysResidentMip(tiledDesc.Width, tiledDesc.Height, packedDesc.NumStandardMips);
             entry->minAllowedMip = ComputeMinAllowedMip(tiledDesc.Width, tiledDesc.Height, entry->alwaysResidentMip);
             if (!knownDdsPath.empty()) {
@@ -417,6 +437,23 @@ namespace stt
             }
         }
         entry->lastNeededHighTime = m_elapsedSecondsAtomic.load(std::memory_order_relaxed);
+
+        // Compute full-res tile count upfront so VRAM-reserve mode can keep newly loaded textures full-res
+        // while free VRAM is abundant and the tile pool still has comfortable headroom (< 75%).
+        std::uint32_t fullResTiles = packedDesc.NumTilesForPackedMips;
+        for (UINT m = entry->minAllowedMip; m < packedDesc.NumStandardMips; ++m) {
+            fullResTiles +=
+                tilings[m].WidthInTiles * tilings[m].HeightInTiles * std::max<UINT>(1u, tilings[m].DepthInTiles);
+        }
+        const bool reserveDisengagedWithHeadroom =
+            (vramReserveMB > 0u) &&
+            !m_vramReserveEngaged.load(std::memory_order_relaxed) &&
+            ((m_cachedPoolUsedTiles.load(std::memory_order_relaxed) + fullResTiles) * 4u <
+             m_cachedPoolBudgetTiles.load(std::memory_order_relaxed) * 3u);
+        const bool allowLoadCap =
+            m_streamingEnabled.load(std::memory_order_relaxed) &&
+            !forceInitialFullRes &&
+            !reserveDisengagedWithHeadroom;
 
         // If a known path (and optionally already-parsed header from load-time capture) is provided,
         // skip uploading top mips right away (saving VRAM & upload time on load!). Otherwise start with
@@ -432,7 +469,7 @@ namespace stt
                     entry->ddsVerified = true;
                     entry->ddsVerifyRequested = true;
                     m_totalLoadCaptured.fetch_add(1, std::memory_order_relaxed);
-                    if (m_streamingEnabled.load(std::memory_order_relaxed)) {
+                    if (allowLoadCap) {
                         initialTopMip = entry->alwaysResidentMip;
                     }
                 }
@@ -446,7 +483,7 @@ namespace stt
                         entry->ddsVerified = true;
                         entry->ddsVerifyRequested = true;
                         m_totalLoadCaptured.fetch_add(1, std::memory_order_relaxed);
-                        if (m_streamingEnabled.load(std::memory_order_relaxed)) {
+                        if (allowLoadCap) {
                             initialTopMip = entry->alwaysResidentMip;
                         }
                     }
@@ -974,6 +1011,7 @@ namespace stt
         entry.seenThisPass = true;
         if (pinnedFullRes) {
             entry.passPinnedFullRes = true;
+            entry.snapNextFade = true;
         }
         if (requiredPixels > entry.passMaxRequiredPx) {
             entry.passMaxRequiredPx = requiredPixels;
@@ -1013,7 +1051,14 @@ namespace stt
     {
         std::scoped_lock lk(m_entriesMutex);
         const bool active = m_streamingEnabled.load(std::memory_order_relaxed) && !m_config.compatibilityProbeOnly;
+        const bool reserveIdle =
+            (m_config.vramReserveMB > 0u) && !m_vramReserveEngaged.load(std::memory_order_relaxed);
+        const std::uint32_t poolUsed = m_cachedPoolUsedTiles.load(std::memory_order_relaxed);
+        const std::uint32_t poolBudget = m_cachedPoolBudgetTiles.load(std::memory_order_relaxed);
+        const bool poolCanRefill =
+            (poolBudget > 0u) && (static_cast<std::uint64_t>(poolUsed) * 100ull < static_cast<std::uint64_t>(poolBudget) * 70ull);
         ScanPassSummary summary{};
+        std::uint32_t pinnedPreviewCount = 0;
 
         for (auto& [id, entryPtr] : m_entries) {
             auto& e = *entryPtr;
@@ -1021,6 +1066,9 @@ namespace stt
                 continue;
             }
             ++summary.totalActive;
+            if (e.passPinnedFullRes && !e.excluded) {
+                ++pinnedPreviewCount;
+            }
 
             if (!active || e.excluded || e.passPinnedFullRes) {
                 e.targetMip = e.minAllowedMip;
@@ -1032,13 +1080,23 @@ namespace stt
             } else if (e.seenThisPass) {
                 ++summary.seenTextures;
                 const std::uint32_t maxDim = std::max(e.width, e.height);
-                const std::uint32_t desired = ComputeTargetMip(
+                std::uint32_t desired = ComputeTargetMip(
                     maxDim,
                     e.alwaysResidentMip,
                     e.minAllowedMip,
                     e.passMaxRequiredPx,
                     m_config.lodBias,
                     e.mappedTopMip);
+                if (reserveIdle) {
+                    // In VRAM-reserve idle state (abundant free VRAM), refill seen textures toward full
+                    // allowed res while pool headroom is comfortable, and never request eviction.
+                    if (poolCanRefill) {
+                        desired = e.minAllowedMip;
+                    } else {
+                        desired = std::min(desired, e.mappedTopMip);
+                    }
+                    e.lastNeededHighTime = m_elapsedSeconds;
+                }
                 e.targetMip = desired;
                 if (desired <= e.mappedTopMip) {
                     e.lastNeededHighTime = m_elapsedSeconds;
@@ -1050,7 +1108,13 @@ namespace stt
             } else {
                 // Not referenced anywhere in the loaded scene graph during this complete pass.
                 ++summary.unseenTextures;
-                e.targetMip = e.alwaysResidentMip;
+                if (reserveIdle) {
+                    // Hold current residency steady while free VRAM is comfortably above the reserve.
+                    e.targetMip = e.mappedTopMip;
+                    e.lastNeededHighTime = m_elapsedSeconds;
+                } else {
+                    e.targetMip = e.alwaysResidentMip;
+                }
             }
 
             // Reset pass accumulators for next pass.
@@ -1060,6 +1124,7 @@ namespace stt
             // Retain decayed priority slightly so promotions keep ordering between passes.
             e.passMaxPriority *= 0.5f;
         }
+        m_lastPassPinnedCount.store(pinnedPreviewCount, std::memory_order_relaxed);
 
         if (outSummary) {
             *outSummary = summary;
@@ -1365,10 +1430,13 @@ namespace stt
                 m_context2->TiledResourceBarrier(e.texture, e.texture);
                 e.mappedTopMip = newTopMip;
                 // Keep currentMinLod where it was so AdvanceMinLodFades smoothly interpolates down to newTopMip!
-                // If fadeDurationMs == 0, snap immediately.
-                if (m_config.fadeDurationMs <= 0.0f) {
+                // If fadeDurationMs == 0 or this texture was pinned by a 3D menu preview, snap sharp immediately.
+                if (m_config.fadeDurationMs <= 0.0f || e.snapNextFade) {
                     e.currentMinLod = static_cast<float>(e.mappedTopMip);
                     m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
+                    if (e.mappedTopMip <= e.minAllowedMip) {
+                        e.snapNextFade = false;
+                    }
                 }
                 m_lastPromotionFrame = m_frameIndex;
                 m_totalPromotions.fetch_add(1, std::memory_order_relaxed);
@@ -1397,14 +1465,23 @@ namespace stt
             }
             const float goalLod = static_cast<float>(e.mappedTopMip);
             if (e.currentMinLod > goalLod) {
-                const float diff = e.currentMinLod - goalLod;
-                const float step = std::max(maxStep, diff * maxStep);
-                e.currentMinLod = std::max(goalLod, e.currentMinLod - step);
+                if (e.snapNextFade) {
+                    e.currentMinLod = goalLod;
+                    if (e.mappedTopMip <= e.minAllowedMip) {
+                        e.snapNextFade = false;
+                    }
+                } else {
+                    const float diff = e.currentMinLod - goalLod;
+                    const float step = std::max(maxStep, diff * maxStep);
+                    e.currentMinLod = std::max(goalLod, e.currentMinLod - step);
+                }
                 m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
             } else if (e.currentMinLod < goalLod) {
                 // Safety clamp: NEVER allow MinLOD below mappedTopMip!
                 e.currentMinLod = goalLod;
                 m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
+            } else if (e.snapNextFade && e.mappedTopMip <= e.minAllowedMip) {
+                e.snapNextFade = false;
             }
         }
     }
@@ -1508,6 +1585,11 @@ namespace stt
     void TiledTextureManager::EvaluateEvictions()
     {
         if (!m_streamingEnabled.load(std::memory_order_relaxed) || m_config.compatibilityProbeOnly) {
+            return;
+        }
+        // In optional VRAM-reserve mode, pause cold distance-based evictions whenever free dedicated VRAM
+        // is comfortably above the reserve (EvictColdestForTiles still protects the 3840 MiB tile pool cap).
+        if (m_config.vramReserveMB > 0u && !m_vramReserveEngaged.load(std::memory_order_relaxed)) {
             return;
         }
 
@@ -1798,6 +1880,108 @@ namespace stt
         m_lastFencedFrame = m_frameIndex;
     }
 
+    VramSnapshot TiledTextureManager::QueryLiveVram() const
+    {
+        if (m_vramQueryOverride) {
+            return m_vramQueryOverride();
+        }
+
+        VramSnapshot snap{};
+        bool haveDxgi = false;
+        std::uint64_t dxgiFree = 0;
+        if (m_dxgiAdapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
+            if (SUCCEEDED(m_dxgiAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo)) &&
+                memInfo.Budget > 0) {
+                snap.budgetBytes = memInfo.Budget;
+                snap.usageBytes = memInfo.CurrentUsage;
+                dxgiFree = (memInfo.Budget > memInfo.CurrentUsage) ? (memInfo.Budget - memInfo.CurrentUsage) : 0;
+                snap.freeBytes = dxgiFree;
+                snap.valid = true;
+                haveDxgi = true;
+            }
+        }
+
+        if (m_hasAdapterLuid) {
+            if (const auto kmt = gpu_memory::QueryDedicatedVram(m_adapterLuid)) {
+                snap.demotedBytes = kmt->processDemoted;
+                const std::uint64_t adapterFree = kmt->AdapterFree();
+                if (haveDxgi) {
+                    // Use the tighter of Windows process budget headroom and adapter-wide free VRAM.
+                    snap.freeBytes = std::min(dxgiFree, adapterFree);
+                } else if (kmt->adapterLimit > 0) {
+                    snap.budgetBytes = kmt->adapterLimit;
+                    snap.usageBytes = kmt->adapterResident;
+                    snap.freeBytes = adapterFree;
+                    snap.valid = true;
+                }
+            }
+        }
+        return snap;
+    }
+
+    void TiledTextureManager::UpdateVramReserveState(bool forceQuery)
+    {
+        constexpr double kVramPollIntervalSec = 0.5;
+        if (!forceQuery && (m_elapsedSeconds - m_lastVramPollElapsed) < kVramPollIntervalSec) {
+            return;
+        }
+        m_lastVramPollElapsed = m_elapsedSeconds;
+
+        const VramSnapshot snap = QueryLiveVram();
+        m_lastVramSnapshot = snap;
+
+        if (m_config.vramReserveMB == 0u) {
+            m_vramReserveEngaged.store(true, std::memory_order_release);
+            return;
+        }
+
+        const bool wasEngaged = m_vramReserveEngaged.load(std::memory_order_relaxed);
+        bool nextEngaged = wasEngaged;
+        if (!snap.valid) {
+            // Fail safe: if VRAM metrics are unavailable, stay engaged to prevent VRAM exhaustion.
+            nextEngaged = true;
+        } else {
+            const std::uint64_t reserveBytes = static_cast<std::uint64_t>(m_config.vramReserveMB) * 1024ull * 1024ull;
+            const std::uint64_t refillGapBytes = static_cast<std::uint64_t>(m_config.vramRefillGapMB) * 1024ull * 1024ull;
+            const auto poolStats = m_tilePool.GetStats();
+            const double poolPressure = (poolStats.budgetTiles > 0u)
+                ? static_cast<double>(poolStats.liveTiles + poolStats.pendingFreeTiles) / static_cast<double>(poolStats.budgetTiles)
+                : 0.0;
+
+            if (!wasEngaged) {
+                if (snap.freeBytes < reserveBytes || snap.demotedBytes > 0u || poolPressure >= 0.85) {
+                    nextEngaged = true;
+                }
+            } else {
+                if (snap.freeBytes >= (reserveBytes + refillGapBytes) && snap.demotedBytes == 0u && poolPressure < 0.70) {
+                    nextEngaged = false;
+                }
+            }
+        }
+
+        m_vramReserveEngaged.store(nextEngaged, std::memory_order_release);
+        if (nextEngaged != wasEngaged && snap.valid) {
+            constexpr double kMiB = 1024.0 * 1024.0;
+            spdlog::info(
+                "[TiledTextures] VRAM-reserve gate {} (free={:.0f} MiB, usage={:.0f}/{:.0f} MiB, demoted={:.0f} MiB, reserve={} MiB +{} MiB gap)",
+                nextEngaged ? "ENGAGED" : "DISENGAGED",
+                static_cast<double>(snap.freeBytes) / kMiB,
+                static_cast<double>(snap.usageBytes) / kMiB,
+                static_cast<double>(snap.budgetBytes) / kMiB,
+                static_cast<double>(snap.demotedBytes) / kMiB,
+                m_config.vramReserveMB,
+                m_config.vramRefillGapMB);
+        }
+    }
+
+    void TiledTextureManager::SetVramQueryCallback(VramQueryCallback callback)
+    {
+        std::scoped_lock gpuLk(m_gpuMutex);
+        m_vramQueryOverride = std::move(callback);
+        UpdateVramReserveState(/*forceQuery=*/true);
+    }
+
     void TiledTextureManager::CompactTilePool()
     {
         if (!m_allowExistingTextureOps.load(std::memory_order_acquire) || !m_config.enableCompaction) {
@@ -2046,6 +2230,7 @@ namespace stt
         m_elapsedSecondsAtomic.store(m_elapsedSeconds, std::memory_order_relaxed);
 
         PollGpuFences();
+        UpdateVramReserveState(/*forceQuery=*/false);
         ProcessDestroyedEntries();
         // Only reclaim deferred tiles when BOTH kTileReclaimFenceFrames CPU frames have elapsed
         // AND the hardware D3D11_QUERY_EVENT issued after the unmap has retired on the GPU.
@@ -2088,6 +2273,9 @@ namespace stt
         m_config.evictDelaySeconds = newConfig.evictDelaySeconds;
         m_config.uploadBudgetMBPerFrame = newConfig.uploadBudgetMBPerFrame;
         m_config.sceneScanBudgetMs = newConfig.sceneScanBudgetMs;
+        m_config.vramReserveMB = newConfig.vramReserveMB;
+        m_config.vramRefillGapMB = newConfig.vramRefillGapMB;
+        m_config.pin3DPreviewsFullRes = newConfig.pin3DPreviewsFullRes;
         m_config.exclusionSubstrings = newConfig.exclusionSubstrings;
         m_config.requireCtrlShift = newConfig.requireCtrlShift;
         m_config.toggleHotkey = newConfig.toggleHotkey;
@@ -2109,6 +2297,7 @@ namespace stt
                 e.targetMip = e.alwaysResidentMip;
             }
         }
+        UpdateVramReserveState(/*forceQuery=*/true);
     }
 
     void TiledTextureManager::SetStreamingEnabled(bool enabled)
@@ -2251,6 +2440,10 @@ namespace stt
         t.tiledResourcesSupported = m_supported;
         t.tiledTier = m_tiledTier;
         t.streamingActive = m_streamingEnabled.load(std::memory_order_relaxed);
+        t.vramReserveMode = (m_config.vramReserveMB > 0u);
+        t.vramReserveEngaged = m_vramReserveEngaged.load(std::memory_order_relaxed);
+        t.pinnedPreviewTextures = m_lastPassPinnedCount.load(std::memory_order_relaxed);
+        t.vram = m_lastVramSnapshot;
         t.frameIndex = m_frameIndex;
         t.totalPromotions = m_totalPromotions.load(std::memory_order_relaxed);
         t.totalEvictions = m_totalEvictions.load(std::memory_order_relaxed);

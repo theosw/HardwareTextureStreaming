@@ -101,6 +101,8 @@ if(STT_BUILD_PLUGIN)
         src/skse/BSResourceHooks.cpp
         src/skse/D3D11Hooks.h
         src/skse/D3D11Hooks.cpp
+        src/skse/MenuIntegration.h
+        src/skse/MenuIntegration.cpp
         src/skse/SceneScanner.h
         src/skse/SceneScanner.cpp
         src/skse/SkyrimDDSReader.h

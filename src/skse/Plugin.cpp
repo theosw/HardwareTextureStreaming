@@ -1,5 +1,6 @@
 #include "core/Config.h"
 #include "skse/D3D11Hooks.h"
+#include "skse/MenuIntegration.h"
 
 namespace
 {
@@ -62,6 +63,7 @@ namespace
             break;
         case SKSE::MessagingInterface::kDataLoaded:
             stt::skse::EnsureLateAttach();
+            stt::skse::RegisterMenuFrameworkUI();
             break;
         case SKSE::MessagingInterface::kPreLoadGame:
         case SKSE::MessagingInterface::kNewGame:

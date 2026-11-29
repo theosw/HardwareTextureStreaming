@@ -380,8 +380,14 @@ namespace stt::skse
 
     void SceneScanner::ScanInventoryPreviews(TiledTextureManager& manager)
     {
+        if (!m_config.pin3DPreviewsFullRes) {
+            return;
+        }
+
         CameraView dummyCam{};
         std::vector<RE::NiPointer<RE::NiAVObject>> localStack;
+        RE::NiPointer<RE::NiSourceTexture> bookPageTex;
+
         if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
             const auto& rd = inv3d->GetRuntimeData();
             for (const auto& model : rd.loadedModels) {
@@ -389,22 +395,59 @@ namespace stt::skse
                     localStack.emplace_back(model.spModel.get());
                 }
             }
+            if (inv3d->tempRef) {
+                if (auto* temp3d = inv3d->tempRef->Get3D()) {
+                    localStack.emplace_back(temp3d);
+                }
+            }
         }
         if (auto* ui3d = RE::UI3DSceneManager::GetSingleton()) {
             RE::BSSpinLockGuard lk(ui3d->lock);
+            if (ui3d->shadowSceneNode) {
+                localStack.emplace_back(ui3d->shadowSceneNode);
+            }
             for (const auto& menuObj : ui3d->menuObjects) {
                 if (menuObj) {
                     localStack.emplace_back(menuObj.get());
                 }
             }
         }
+        if (auto* ui = RE::UI::GetSingleton()) {
+            if (auto bookMenu = ui->GetMenu<RE::BookMenu>(RE::BookMenu::MENU_NAME)) {
+                const auto& brd = bookMenu->GetRuntimeData();
+                if (brd.bookModel) {
+                    localStack.emplace_back(brd.bookModel.get());
+                }
+                if (brd.pageTextGeo) {
+                    localStack.emplace_back(brd.pageTextGeo.get());
+                }
+                if (brd.pageTexture) {
+                    bookPageTex.reset(brd.pageTexture);
+                }
+            }
+        }
+
+        if (bookPageTex) {
+            DemandEstimate bookDemand{};
+            bookDemand.requiredPixels = 16384.0f;
+            bookDemand.priority = 1e7f;
+            bookDemand.inFront = true;
+            if (SubmitSourceTexture(bookPageTex.get(), bookDemand, manager, true)) {
+                ++m_passTexSubmits;
+            }
+        }
+
         if (localStack.empty()) {
             return;
         }
+
+        std::unordered_set<const RE::NiAVObject*> visitedPreview;
         while (!localStack.empty()) {
             auto obj = std::move(localStack.back());
             localStack.pop_back();
-            if (!obj) continue;
+            if (!obj || !visitedPreview.insert(obj.get()).second) {
+                continue;
+            }
             if (auto* geom = obj->AsGeometry()) {
                 ProcessGeometry(geom, dummyCam, manager, true);
             } else if (auto* node = obj->AsNode()) {
@@ -542,8 +585,8 @@ namespace stt::skse
 
         DemandEstimate demand{};
         if (pinnedFullRes) {
-            demand.requiredPixels = 8192.0f;
-            demand.priority = 1e6f;
+            demand.requiredPixels = 16384.0f;
+            demand.priority = 1e7f;
             demand.inFront = true;
         } else {
             const float worldScale = std::max(0.01f, std::isfinite(geom->world.scale) ? geom->world.scale : 1.0f);

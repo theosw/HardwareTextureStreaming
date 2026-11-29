@@ -9,7 +9,9 @@ Cuts texture VRAM usage in heavy 2K/4K modlists (typically **4–9 GiB saved** i
 Install like any standard SKSE64 plugin (MO2 / Vortex) so `SkyrimTiledTextures.dll` and `SkyrimTiledTextures.ini` land in `Data/SKSE/Plugins/`.
 
 - **Requirements**: SKSE64 + Address Library for SKSE Plugins (SE 1.5.97 or AE 1.6.x), and a DirectX 11.2 Tiled Resources capable GPU (virtually all NVIDIA Maxwell+, AMD GCN+, and Intel Gen9+ GPUs).
-- **Zero manual setup required**: `PoolBudgetMB = 0` automatically sizes the tile pool to 35% of dedicated GPU VRAM (clamped `512..3840 MiB`).
+- **Optional in-game UI**: Automatically registers a live settings & VRAM telemetry menu when **SKSE Menu Framework** is installed (zero hard dependency; works cleanly with INI/hotkeys alone too).
+- **Zero manual setup required**: `PoolBudgetMB = 0` automatically sizes the tile pool to 35% of dedicated GPU VRAM (clamped `512..3840 MiB`). Optionally enable `VramReserveMB > 0` in the menu or INI to keep streaming idle until free GPU VRAM drops below your reserve.
+- **Full-res loading screens & 3D menu previews**: Automatically detects `TESLoadScreen` mod texture folders and keeps 3D item previews (Inventory, Barter, Container, Crafting, Magic, Book, Lockpicking) at full resolution with instant MinLOD snap.
 
 ## In-Game Hotkeys
 

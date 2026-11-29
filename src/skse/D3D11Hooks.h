@@ -1,11 +1,22 @@
 #pragma once
 
 #include "core/Config.h"
+#include "core/TiledTextureManager.h"
 
+#include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace stt::skse
 {
+    struct ScannerTelemetry
+    {
+        std::uint64_t completedPasses = 0;
+        double lastStepMs = 0.0;
+        bool previewMenuOpen = false;
+        std::uint32_t autoExcludedLoadScreenFolders = 0;
+    };
+
     // Installs D3D11CreateDeviceAndSwapChain pass-through hook (kPostLoad),
     // BSResource::Stream::DoRead load-time DDS path capture, and
     // BSGraphics::Renderer::Begin/End per-frame hooks (swapchain-free for full TRP/ENB/CS compatibility).
@@ -16,4 +27,16 @@ namespace stt::skse
 
     // Resets transient scene scanner state on save load / new game.
     void OnGameStateReset();
+
+    // Runtime control & telemetry API for SKSE Menu Framework UI and diagnostics.
+    [[nodiscard]] StreamerTelemetry GetTelemetrySnapshot();
+    [[nodiscard]] ScannerTelemetry GetScannerTelemetry();
+    [[nodiscard]] Config GetRuntimeConfig();
+    void ApplyRuntimeConfigLive(const Config& newConfig);
+    [[nodiscard]] bool SaveCurrentConfigToIni(std::string* errorOut = nullptr);
+    [[nodiscard]] bool ReloadConfigFromIni(std::string* statusOut = nullptr);
+    void ResetRuntimeDefaults();
+    void SetStreamingEnabledLive(bool enabled);
+    void TriggerFadeTestLive();
+    void LogCrosshairDiagnosticLive();
 }

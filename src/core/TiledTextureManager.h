@@ -6,6 +6,7 @@
 #include "core/TilePool.h"
 
 #include <d3d11_2.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -62,17 +63,31 @@ namespace stt
         bool readInFlight = false;
     };
 
+    struct VramSnapshot
+    {
+        std::uint64_t budgetBytes = 0;
+        std::uint64_t usageBytes = 0;
+        std::uint64_t freeBytes = 0;
+        std::uint64_t demotedBytes = 0;
+        bool valid = false;
+    };
+
+    using VramQueryCallback = std::function<VramSnapshot()>;
+
     struct StreamerTelemetry
     {
         bool tiledResourcesSupported = false;
         D3D11_TILED_RESOURCES_TIER tiledTier = D3D11_TILED_RESOURCES_NOT_SUPPORTED;
         bool streamingActive = true;
+        bool vramReserveMode = false;
+        bool vramReserveEngaged = true;
 
         std::uint64_t frameIndex = 0;
         std::uint32_t trackedTextures = 0;
         std::uint32_t boundPathTextures = 0;
         std::uint32_t verifiedDdsTextures = 0;
         std::uint32_t activeFadingTextures = 0;
+        std::uint32_t pinnedPreviewTextures = 0;
         std::uint32_t pendingInitCount = 0;
         std::uint32_t inFlightReads = 0;
 
@@ -85,6 +100,7 @@ namespace stt
         std::uint64_t totalLoadCaptured = 0;
         std::uint64_t totalCompactedTiles = 0;
 
+        VramSnapshot vram{};
         TilePoolStats pool{};
     };
 
@@ -124,7 +140,8 @@ namespace stt
             const D3D11_SUBRESOURCE_DATA* initialData,
             ID3D11Texture2D** ppTexture2D,
             std::string_view knownDdsPath = {},
-            const DDSHeaderInfo* knownDdsHeader = nullptr);
+            const DDSHeaderInfo* knownDdsHeader = nullptr,
+            bool forceInitialFullRes = false);
 
         // Hot-reloads runtime-tunable streaming config fields (LodBias, MaxResidentDimension,
         // MinResidentDimension, FadeDurationMs, EvictDelaySeconds, Exclusions, etc.) live.
@@ -190,6 +207,13 @@ namespace stt
 
         // Marks the current thread as the render thread (used by Initialize and hooks).
         void SetRenderThreadId(std::uint32_t threadId) noexcept { m_renderThreadId.store(threadId, std::memory_order_relaxed); }
+
+        // Optional override for live VRAM sampling (used by deterministic Catch2 tests).
+        void SetVramQueryCallback(VramQueryCallback callback);
+        [[nodiscard]] bool IsVramReserveEngaged() const noexcept
+        {
+            return m_vramReserveEngaged.load(std::memory_order_relaxed);
+        }
 
     private:
         struct LifetimeHub
@@ -295,6 +319,7 @@ namespace stt
             float passMaxRequiredPx = 0.0f;
             float passMaxPriority = 0.0f;
             bool passPinnedFullRes = false;
+            bool snapNextFade = false;
             bool seenThisPass = false;
             double lastNeededHighTime = 0.0;
             bool readInFlight = false;
@@ -341,6 +366,8 @@ namespace stt
 
         void PollGpuFences();
         void IssueGpuFenceIfNeeded();
+        [[nodiscard]] VramSnapshot QueryLiveVram() const;
+        void UpdateVramReserveState(bool forceQuery = false);
 
         void ProcessDestroyedEntries();
         void DrainPendingInits();
@@ -354,6 +381,14 @@ namespace stt
 
         Microsoft::WRL::ComPtr<ID3D11Device2> m_device2;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext2> m_context2;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> m_dxgiAdapter3;
+        LUID m_adapterLuid{};
+        bool m_hasAdapterLuid = false;
+        VramQueryCallback m_vramQueryOverride;
+        VramSnapshot m_lastVramSnapshot{};
+        double m_lastVramPollElapsed = -10.0;
+        std::atomic<bool> m_vramReserveEngaged{ true };
+        std::atomic<std::uint32_t> m_lastPassPinnedCount{ 0 };
         Config m_config{};
         std::shared_ptr<IDDSFileReader> m_reader;
         TilePool m_tilePool;

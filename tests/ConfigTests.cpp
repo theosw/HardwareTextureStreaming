@@ -2,6 +2,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
 TEST_CASE("NormalizeTexturePath canonicalizes slashes, case, and data prefix", "[config]")
 {
     REQUIRE(stt::NormalizeTexturePath("Data/Textures/Architecture/WoodPost.DDS") ==
@@ -40,6 +44,9 @@ FadeDurationMs = 200.0
 EvictDelaySeconds = 6.0
 UploadBudgetMBPerFrame = 12.0
 WorkerThreads = 4
+VramReserveMB = 1536
+VramRefillGapMB = 768
+Pin3DPreviewsFullRes = false
 
 [Exclusions]
 PathSubstrings = interface/;custom\hero\
@@ -67,6 +74,9 @@ ToggleHotkey = 0x7A
     REQUIRE(cfg.evictDelaySeconds == 6.0);
     REQUIRE(cfg.uploadBudgetMBPerFrame == 12.0);
     REQUIRE(cfg.workerThreads == 4);
+    REQUIRE(cfg.vramReserveMB == 1536);
+    REQUIRE(cfg.vramRefillGapMB == 768);
+    REQUIRE_FALSE(cfg.pin3DPreviewsFullRes);
     REQUIRE(cfg.compatibilityProbeOnly);
     REQUIRE(cfg.toggleHotkey == 0x7Au);
 
@@ -90,4 +100,47 @@ TEST_CASE("ComputeAutoPoolBudgetMB scales and clamps sensibly", "[config]")
     REQUIRE(stt::ComputeAutoPoolBudgetMB(24ULL * 1024 * 1024 * 1024) == 3840);
     // 1 GiB VRAM -> clamped to 512 MiB
     REQUIRE(stt::ComputeAutoPoolBudgetMB(1ULL * 1024 * 1024 * 1024) == 512);
+}
+
+TEST_CASE("SaveConfigToFile round-trips runtime settings while preserving custom exclusions", "[config]")
+{
+    const auto tmpPath = std::filesystem::temp_directory_path() / "stt_config_roundtrip_test.ini";
+    {
+        std::ofstream out(tmpPath, std::ios::trunc);
+        out << "; User comment header\n"
+            << "[Exclusions]\n"
+            << "PathSubstrings = interface\\;mycustomfolder\\\n";
+    }
+
+    stt::Config toSave{};
+    toSave.vramReserveMB = 2048;
+    toSave.vramRefillGapMB = 512;
+    toSave.pin3DPreviewsFullRes = false;
+    toSave.minResidentDimension = 512;
+    toSave.maxResidentDimension = 2048;
+    toSave.lodBias = -0.5f;
+    toSave.fadeDurationMs = 75.0f;
+    toSave.evictDelaySeconds = 12.5;
+    toSave.requireCtrlShift = false;
+
+    std::string err;
+    REQUIRE(stt::SaveConfigToFile(tmpPath, toSave, &err));
+    REQUIRE(err.empty());
+
+    std::string warn;
+    const auto reloaded = stt::LoadConfigFromFile(tmpPath, &warn);
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    REQUIRE(warn.empty());
+    REQUIRE(reloaded.vramReserveMB == 2048);
+    REQUIRE(reloaded.vramRefillGapMB == 512);
+    REQUIRE_FALSE(reloaded.pin3DPreviewsFullRes);
+    REQUIRE(reloaded.minResidentDimension == 512);
+    REQUIRE(reloaded.maxResidentDimension == 2048);
+    REQUIRE(reloaded.lodBias == -0.5f);
+    REQUIRE(reloaded.fadeDurationMs == 75.0f);
+    REQUIRE(reloaded.evictDelaySeconds == 12.5);
+    REQUIRE_FALSE(reloaded.requireCtrlShift);
+    REQUIRE(reloaded.IsExcludedPath("textures/mycustomfolder/sword.dds"));
 }

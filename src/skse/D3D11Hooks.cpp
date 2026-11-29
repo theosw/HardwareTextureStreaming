@@ -35,7 +35,10 @@ namespace stt::skse
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
         std::atomic<std::uint32_t> g_loadingRenderThreadId{ 0 };
         std::atomic<bool> g_loadingRenderThreadActive{ false };
+        std::atomic<bool> g_previewMenuOpen{ false };
+        std::atomic<bool> g_pin3DPreviewsFullRes{ true };
         std::atomic<bool> g_scannerResetRequested{ false };
+        std::mutex g_configMutex;
         std::vector<std::string> g_autoLoadScreenExclusions;
         double g_postLoadSettleRemainingSec = 0.5;
         double g_focusSettleRemainingSec = 0.0;
@@ -51,6 +54,24 @@ namespace stt::skse
             return ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
                    ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
                    ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
+        }
+
+        bool Is3DPreviewMenuOpen()
+        {
+            auto* ui = RE::UI::GetSingleton();
+            if (!ui) {
+                return false;
+            }
+            return ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::GiftMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::CraftingMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MagicMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::BookMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::LockpickingMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::StatsMenu::MENU_NAME);
         }
 
         void AppendAutoLoadScreenExclusions(Config& cfg)
@@ -260,9 +281,19 @@ namespace stt::skse
                 const auto captured = LookupCapturedDds(desc, initialData);
                 const std::string_view knownPath = captured ? std::string_view(captured->normalizedPath) : std::string_view{};
                 const DDSHeaderInfo* knownHeader = captured ? &captured->header : nullptr;
+                const bool forcePreviewFullRes =
+                    g_pin3DPreviewsFullRes.load(std::memory_order_relaxed) &&
+                    g_previewMenuOpen.load(std::memory_order_relaxed);
 
                 if (g_manager.TryCreateTiledTexture(
-                        &LockedCreateTiledTexture2D, device, desc, initialData, ppTexture2D, knownPath, knownHeader)) {
+                        &LockedCreateTiledTexture2D,
+                        device,
+                        desc,
+                        initialData,
+                        ppTexture2D,
+                        knownPath,
+                        knownHeader,
+                        forcePreviewFullRes)) {
                     return S_OK;
                 }
             }
@@ -409,39 +440,13 @@ namespace stt::skse
             }
 
             if (checkRisingEdge(g_config.reloadConfigHotkey, g_prevReloadKeyDown)) {
-                std::string warning;
-                const Config reloaded = LoadConfigFromFile(g_iniPath, &warning);
-                if (!warning.empty()) {
-                    logger::warn("[Hotkey] INI reload warning: {}", warning);
+                std::string status;
+                if (!ReloadConfigFromIni(&status)) {
+                    logger::warn("[Hotkey] INI reload warning: {}", status);
                     ShowToast("TiledTextures: INI reload failed (check log)");
                 } else {
-                    Config merged = reloaded;
-                    AppendAutoLoadScreenExclusions(merged);
-                    g_manager.ApplyRuntimeConfig(merged);
-                    g_scanner.Configure(merged);
-                    g_config.statsIntervalSeconds = merged.statsIntervalSeconds;
-                    g_config.enableCompaction = merged.enableCompaction;
-                    g_config.minResidentDimension = merged.minResidentDimension;
-                    g_config.maxResidentDimension = merged.maxResidentDimension;
-                    g_config.safetyMultiplier = merged.safetyMultiplier;
-                    g_config.lodBias = merged.lodBias;
-                    g_config.fadeDurationMs = merged.fadeDurationMs;
-                    g_config.evictDelaySeconds = merged.evictDelaySeconds;
-                    g_config.uploadBudgetMBPerFrame = merged.uploadBudgetMBPerFrame;
-                    g_config.sceneScanBudgetMs = merged.sceneScanBudgetMs;
-                    g_config.exclusionSubstrings = merged.exclusionSubstrings;
-                    g_config.requireCtrlShift = merged.requireCtrlShift;
-                    g_config.statusHotkey = merged.statusHotkey;
-                    g_config.toggleHotkey = merged.toggleHotkey;
-                    g_config.fadeTestHotkey = merged.fadeTestHotkey;
-                    g_config.reloadConfigHotkey = merged.reloadConfigHotkey;
-                    const auto toast = std::format(
-                        "TiledTextures: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={})",
-                        g_config.lodBias,
-                        g_config.minResidentDimension,
-                        g_config.maxResidentDimension);
-                    logger::info("[Hotkey] {}", toast);
-                    ShowToast(toast);
+                    logger::info("[Hotkey] {}", status);
+                    ShowToast(status);
                 }
             }
         }
@@ -465,11 +470,17 @@ namespace stt::skse
             const double fullMB = static_cast<double>(t.fullMipChainBytes) / (1024.0 * 1024.0);
             const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
             const double savedMB = std::max(0.0, fullMB - residentMB);
+            const double vramUseMB = static_cast<double>(t.vram.usageBytes) / (1024.0 * 1024.0);
+            const double vramBudMB = static_cast<double>(t.vram.budgetBytes) / (1024.0 * 1024.0);
+            const double vramFreeMB = static_cast<double>(t.vram.freeBytes) / (1024.0 * 1024.0);
             logger::info(
-                "[Telemetry] active={} ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, unnamed={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}) fading={} inFlight={} | "
+                "[Telemetry] active={} reserve={}({}) ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, unnamed={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}) fading={} pinned3D={} inFlight={} | "
                 "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}, compact={}t) | "
+                "vram={:.0f}/{:.0f} MiB (free={:.0f}) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
                 t.streamingActive,
+                t.vramReserveMode ? "ON" : "OFF",
+                t.vramReserveEngaged ? "engaged" : "idle",
                 g_manager.IsIoPaused(),
                 t.trackedTextures,
                 t.boundPathTextures,
@@ -483,6 +494,7 @@ namespace stt::skse
                 t.totalSkipped,
                 g_createFrameLockTimeouts.load(std::memory_order_relaxed),
                 t.activeFadingTextures,
+                t.pinnedPreviewTextures,
                 t.inFlightReads,
                 t.pool.LiveMB(),
                 t.pool.PoolMB(),
@@ -490,6 +502,9 @@ namespace stt::skse
                 t.pool.BudgetMB(),
                 t.pool.chunkCount,
                 t.totalCompactedTiles,
+                vramUseMB,
+                vramBudMB,
+                vramFreeMB,
                 residentMB,
                 fullMB,
                 savedMB,
@@ -571,6 +586,7 @@ namespace stt::skse
                     std::memory_order_release);
 
                 const bool inTransition = IsLoadingOrMenuTransition();
+                g_previewMenuOpen.store(!inTransition && Is3DPreviewMenuOpen(), std::memory_order_relaxed);
                 if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
@@ -659,7 +675,11 @@ namespace stt::skse
 
     void InstallEarlyHooks(const Config& config, std::uint32_t mainThreadId, std::filesystem::path iniPath)
     {
-        g_config = config;
+        {
+            std::scoped_lock lk(g_configMutex);
+            g_config = config;
+        }
+        g_pin3DPreviewsFullRes.store(config.pin3DPreviewsFullRes, std::memory_order_relaxed);
         g_mainThreadId = mainThreadId;
         g_iniPath = std::move(iniPath);
         if (!g_config.enabled) {
@@ -723,5 +743,133 @@ namespace stt::skse
         g_manager.SetAllowExistingTextureOps(false);
         g_manager.SetIoPaused(true);
         g_scannerResetRequested.store(true, std::memory_order_release);
+    }
+
+    StreamerTelemetry GetTelemetrySnapshot()
+    {
+        return g_manager.GetTelemetry();
+    }
+
+    ScannerTelemetry GetScannerTelemetry()
+    {
+        ScannerTelemetry s{};
+        s.completedPasses = g_scanner.CompletedPasses();
+        s.lastStepMs = g_scanner.LastStepMs();
+        s.previewMenuOpen = g_previewMenuOpen.load(std::memory_order_relaxed);
+        s.autoExcludedLoadScreenFolders = static_cast<std::uint32_t>(g_autoLoadScreenExclusions.size());
+        return s;
+    }
+
+    Config GetRuntimeConfig()
+    {
+        std::scoped_lock lk(g_configMutex);
+        return g_config;
+    }
+
+    void ApplyRuntimeConfigLive(const Config& newConfig)
+    {
+        Config merged = newConfig;
+        AppendAutoLoadScreenExclusions(merged);
+        {
+            std::scoped_lock lk(g_configMutex);
+            g_config.statsIntervalSeconds = merged.statsIntervalSeconds;
+            g_config.enableCompaction = merged.enableCompaction;
+            g_config.minResidentDimension = merged.minResidentDimension;
+            g_config.maxResidentDimension = merged.maxResidentDimension;
+            g_config.safetyMultiplier = merged.safetyMultiplier;
+            g_config.lodBias = merged.lodBias;
+            g_config.fadeDurationMs = merged.fadeDurationMs;
+            g_config.evictDelaySeconds = merged.evictDelaySeconds;
+            g_config.uploadBudgetMBPerFrame = merged.uploadBudgetMBPerFrame;
+            g_config.sceneScanBudgetMs = merged.sceneScanBudgetMs;
+            g_config.vramReserveMB = merged.vramReserveMB;
+            g_config.vramRefillGapMB = merged.vramRefillGapMB;
+            g_config.pin3DPreviewsFullRes = merged.pin3DPreviewsFullRes;
+            g_config.exclusionSubstrings = merged.exclusionSubstrings;
+            g_config.requireCtrlShift = merged.requireCtrlShift;
+            g_config.statusHotkey = merged.statusHotkey;
+            g_config.toggleHotkey = merged.toggleHotkey;
+            g_config.fadeTestHotkey = merged.fadeTestHotkey;
+            g_config.reloadConfigHotkey = merged.reloadConfigHotkey;
+            merged = g_config;
+        }
+        g_pin3DPreviewsFullRes.store(merged.pin3DPreviewsFullRes, std::memory_order_relaxed);
+        if (g_manager.IsSupported()) {
+            g_manager.ApplyRuntimeConfig(merged);
+        }
+        g_scanner.Configure(merged);
+    }
+
+    bool SaveCurrentConfigToIni(std::string* errorOut)
+    {
+        const Config cfg = GetRuntimeConfig();
+        const bool ok = SaveConfigToFile(g_iniPath, cfg, errorOut);
+        if (ok) {
+            logger::info("[Config] Saved settings to {}", g_iniPath.string());
+        } else if (errorOut) {
+            logger::warn("[Config] Failed to save INI: {}", *errorOut);
+        }
+        return ok;
+    }
+
+    bool ReloadConfigFromIni(std::string* statusOut)
+    {
+        std::string warning;
+        const Config reloaded = LoadConfigFromFile(g_iniPath, &warning);
+        if (!warning.empty()) {
+            if (statusOut) {
+                *statusOut = warning;
+            }
+            return false;
+        }
+        ApplyRuntimeConfigLive(reloaded);
+        if (statusOut) {
+            *statusOut = std::format(
+                "TiledTextures: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={}, VramReserve={} MiB)",
+                reloaded.lodBias,
+                reloaded.minResidentDimension,
+                reloaded.maxResidentDimension,
+                reloaded.vramReserveMB);
+        }
+        return true;
+    }
+
+    void ResetRuntimeDefaults()
+    {
+        Config defaults{};
+        {
+            std::scoped_lock lk(g_configMutex);
+            // Keep startup-only fields (poolBudgetMB, chunkSizeMB, workerThreads, etc.) from active session.
+            defaults.enabled = g_config.enabled;
+            defaults.poolBudgetMB = g_config.poolBudgetMB;
+            defaults.chunkSizeMB = g_config.chunkSizeMB;
+            defaults.minStreamDimension = g_config.minStreamDimension;
+            defaults.workerThreads = g_config.workerThreads;
+            defaults.verifyDdsBeforeEvict = g_config.verifyDdsBeforeEvict;
+            defaults.compatibilityProbeOnly = g_config.compatibilityProbeOnly;
+        }
+        ApplyRuntimeConfigLive(defaults);
+    }
+
+    void SetStreamingEnabledLive(bool enabled)
+    {
+        if (g_manager.IsSupported()) {
+            g_manager.SetStreamingEnabled(enabled);
+        }
+    }
+
+    void TriggerFadeTestLive()
+    {
+        if (g_manager.IsSupported()) {
+            g_manager.TriggerFadeTestSweep();
+        }
+    }
+
+    void LogCrosshairDiagnosticLive()
+    {
+        if (g_manager.IsSupported()) {
+            g_scanner.RequestDiagnosticLog();
+            g_scanner.LogCrosshairDiagnostic(g_manager);
+        }
     }
 }

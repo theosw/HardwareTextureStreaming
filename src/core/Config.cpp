@@ -98,6 +98,11 @@ namespace stt
             cfg.workerThreads = static_cast<std::uint32_t>(std::clamp<long>(
                 ini.GetLongValue("Streaming", "WorkerThreads", static_cast<long>(cfg.workerThreads)), 1L, 8L));
             cfg.verifyDdsBeforeEvict = ini.GetBoolValue("Streaming", "VerifyDdsBeforeEvict", cfg.verifyDdsBeforeEvict);
+            cfg.vramReserveMB = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "VramReserveMB", static_cast<long>(cfg.vramReserveMB)), 0L, 8192L));
+            cfg.vramRefillGapMB = static_cast<std::uint32_t>(std::clamp<long>(
+                ini.GetLongValue("Streaming", "VramRefillGapMB", static_cast<long>(cfg.vramRefillGapMB)), 256L, 4096L));
+            cfg.pin3DPreviewsFullRes = ini.GetBoolValue("Streaming", "Pin3DPreviewsFullRes", cfg.pin3DPreviewsFullRes);
 
             if (const char* exclusions = ini.GetValue("Exclusions", "PathSubstrings", nullptr)) {
                 cfg.exclusionSubstrings = ParseExclusions(exclusions);
@@ -195,6 +200,57 @@ namespace stt
         }
         PopulateConfig(ini, cfg);
         return cfg;
+    }
+
+    bool SaveConfigToFile(const std::filesystem::path& iniPath, const Config& cfg, std::string* errorOut)
+    {
+        if (iniPath.empty()) {
+            if (errorOut) {
+                *errorOut = "INI path is empty";
+            }
+            return false;
+        }
+        CSimpleIniA ini;
+        ini.SetUnicode();
+        // Load existing file if present so comments, exclusions, and unrelated keys are preserved.
+        (void)ini.LoadFile(iniPath.c_str());
+
+        auto formatDouble = [](double v, int precision) {
+            std::ostringstream oss;
+            oss.setf(std::ios::fixed);
+            oss.precision(precision);
+            oss << v;
+            return oss.str();
+        };
+
+        ini.SetBoolValue("General", "Enabled", cfg.enabled);
+        ini.SetValue("General", "StatsIntervalSeconds", formatDouble(cfg.statsIntervalSeconds, 0).c_str());
+
+        ini.SetLongValue("TilePool", "PoolBudgetMB", static_cast<long>(cfg.poolBudgetMB));
+        ini.SetBoolValue("TilePool", "EnableCompaction", cfg.enableCompaction);
+
+        ini.SetLongValue("Streaming", "MinResidentDimension", static_cast<long>(cfg.minResidentDimension));
+        ini.SetLongValue("Streaming", "MaxResidentDimension", static_cast<long>(cfg.maxResidentDimension));
+        ini.SetValue("Streaming", "SafetyMultiplier", formatDouble(cfg.safetyMultiplier, 2).c_str());
+        ini.SetValue("Streaming", "LodBias", formatDouble(cfg.lodBias, 2).c_str());
+        ini.SetValue("Streaming", "FadeDurationMs", formatDouble(cfg.fadeDurationMs, 1).c_str());
+        ini.SetValue("Streaming", "EvictDelaySeconds", formatDouble(cfg.evictDelaySeconds, 2).c_str());
+        ini.SetValue("Streaming", "UploadBudgetMBPerFrame", formatDouble(cfg.uploadBudgetMBPerFrame, 1).c_str());
+        ini.SetValue("Streaming", "SceneScanBudgetMs", formatDouble(cfg.sceneScanBudgetMs, 2).c_str());
+        ini.SetLongValue("Streaming", "VramReserveMB", static_cast<long>(cfg.vramReserveMB));
+        ini.SetLongValue("Streaming", "VramRefillGapMB", static_cast<long>(cfg.vramRefillGapMB));
+        ini.SetBoolValue("Streaming", "Pin3DPreviewsFullRes", cfg.pin3DPreviewsFullRes);
+
+        ini.SetBoolValue("Debug", "RequireCtrlShift", cfg.requireCtrlShift);
+
+        const SI_Error rc = ini.SaveFile(iniPath.c_str());
+        if (rc < 0) {
+            if (errorOut) {
+                *errorOut = "Could not save INI file '" + iniPath.string() + "' (rc=" + std::to_string(rc) + ")";
+            }
+            return false;
+        }
+        return true;
     }
 
     std::uint32_t ComputeAutoPoolBudgetMB(std::uint64_t dedicatedVramBytes)

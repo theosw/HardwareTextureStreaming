@@ -1060,3 +1060,244 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 }
+
+TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview instant snap", "[d3d11][gpu]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const D3D_FEATURE_LEVEL requested[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+
+    if (FAILED(D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, requested, 2,
+            D3D11_SDK_VERSION, &device, &fl, &context)) || !device || !context) {
+        SKIP("No hardware D3D11 device available");
+    }
+
+    ComPtr<ID3D11Device2> dev2;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 opts1{};
+    if (FAILED(device.As(&dev2)) ||
+        FAILED(dev2->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &opts1, sizeof(opts1))) ||
+        opts1.TiledResourcesTier == D3D11_TILED_RESOURCES_NOT_SUPPORTED) {
+        SKIP("Hardware adapter does not support D3D11.2 Tiled Resources");
+    }
+
+    constexpr std::uint32_t kDim = 1024;
+    constexpr std::uint32_t kMips = 11;
+    std::vector<std::vector<std::uint8_t>> mipBuffers(kMips);
+    std::vector<D3D11_SUBRESOURCE_DATA> subresources(kMips);
+    for (std::uint32_t m = 0; m < kMips; ++m) {
+        const auto ml = stt::ComputeMipLayout(DXGI_FORMAT_R8G8B8A8_UNORM, kDim, kDim, m, 0);
+        mipBuffers[m].resize(static_cast<std::size_t>(ml.byteSize), static_cast<std::uint8_t>(200 - m * 10));
+        subresources[m].pSysMem = mipBuffers[m].data();
+        subresources[m].SysMemPitch = ml.rowPitch;
+        subresources[m].SysMemSlicePitch = ml.slicePitch;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = kDim;
+    texDesc.Height = kDim;
+    texDesc.MipLevels = kMips;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    const auto hdrBytes = stt::BuildDX10DDSHeader(kDim, kDim, kMips, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto parsedHdr = stt::ParseDDSHeader(hdrBytes);
+    REQUIRE(parsedHdr.has_value());
+
+    struct MemDdsReader final : public stt::IDDSFileReader
+    {
+        stt::DDSHeaderInfo hdr{};
+        const std::vector<std::vector<std::uint8_t>>* mips = nullptr;
+
+        std::optional<stt::DDSHeaderInfo> ReadHeader(std::string_view, std::string*) override
+        {
+            return hdr;
+        }
+        bool ReadMips(
+            std::string_view,
+            const stt::DDSHeaderInfo&,
+            std::uint32_t firstMip,
+            std::uint32_t lastMip,
+            std::vector<stt::ReadMipPayload>& outPayloads,
+            std::string*) override
+        {
+            outPayloads.clear();
+            for (std::uint32_t m = firstMip; m <= lastMip && m < mips->size(); ++m) {
+                const auto ml = stt::ComputeMipLayout(DXGI_FORMAT_R8G8B8A8_UNORM, kDim, kDim, m, 0);
+                stt::ReadMipPayload p{};
+                p.mipIndex = m;
+                p.rowPitch = ml.rowPitch;
+                p.slicePitch = ml.slicePitch;
+                p.bytes = (*mips)[m];
+                outPayloads.push_back(std::move(p));
+            }
+            return !outPayloads.empty();
+        }
+    };
+
+    auto reader = std::make_shared<MemDdsReader>();
+    reader->hdr = *parsedHdr;
+    reader->mips = &mipBuffers;
+
+    // Part A: VRAM-reserve gate hysteresis (abundant -> tight -> hysteresis band -> abundant refill).
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.evictDelaySeconds = 0.25;
+        cfg.fadeDurationMs = 0.0f;
+        cfg.vramReserveMB = 1024;
+        cfg.vramRefillGapMB = 1024;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        std::atomic<std::uint64_t> fakeFreeMB{ 4096 };
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+        manager.SetVramQueryCallback([&]() {
+            stt::VramSnapshot s{};
+            s.budgetBytes = 16384ull * 1024ull * 1024ull;
+            s.freeBytes = fakeFreeMB.load() * 1024ull * 1024ull;
+            s.usageBytes = s.budgetBytes - s.freeBytes;
+            s.valid = true;
+            return s;
+        });
+
+        // 1. Abundant VRAM (4096 MiB free >= 2048 MiB): reserve gate must be DISENGAGED.
+        REQUIRE_FALSE(manager.IsVramReserveEngaged());
+        ComPtr<ID3D11Texture2D> texIdle;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &texIdle,
+            "textures\\architecture\\reserve_idle.dds", &*parsedHdr));
+        // Load-time mip skipping stays off when VRAM is abundant and pool has headroom -> Mip 0!
+        REQUIRE(manager.GetTextureMappedTopMip(texIdle.Get()) == 0u);
+
+        // Unseen pass + elapsed time must NOT evict while VRAM-reserve is disengaged.
+        manager.EndSceneScanPass();
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.2);
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(texIdle.Get()) == 0u);
+
+        // 2. Drop free VRAM below reserve (512 MiB < 1024 MiB) -> ENGAGED, evicts unseen texture!
+        fakeFreeMB.store(512);
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.2);
+        }
+        REQUIRE(manager.IsVramReserveEngaged());
+        manager.EndSceneScanPass();
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.2);
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(texIdle.Get()) == 2u);
+
+        // New load-captured texture created while ENGAGED starts coarse at alwaysResidentMip (2).
+        ComPtr<ID3D11Texture2D> texTight;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &texTight,
+            "textures\\architecture\\reserve_tight.dds", &*parsedHdr));
+        REQUIRE(manager.GetTextureMappedTopMip(texTight.Get()) == 2u);
+
+        // 3. Hysteresis band (1500 MiB is above 1024 reserve but below 2048 refill threshold) -> stays ENGAGED!
+        fakeFreeMB.store(1500);
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.2);
+        }
+        REQUIRE(manager.IsVramReserveEngaged());
+
+        // 4. Abundant VRAM again (2500 MiB >= 2048 MiB) -> DISENGAGED and seen texture refills to Mip 0!
+        fakeFreeMB.store(2500);
+        for (int i = 0; i < 6; ++i) {
+            manager.TickRenderThread(0.2);
+        }
+        REQUIRE_FALSE(manager.IsVramReserveEngaged());
+
+        // Record even low distance demand on texIdle: reserve-idle refills seen textures to Mip 0.
+        manager.RecordDemand(texIdle.Get(), 128.0f, 1.0f, false);
+        manager.EndSceneScanPass();
+        for (int i = 0; i < 30 && manager.GetTextureMappedTopMip(texIdle.Get()) != 0u; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(texIdle.Get()) == 0u);
+
+        texIdle.Reset();
+        texTight.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
+
+    // Part B: 3D preview forceInitialFullRes bypasses load-cap AND pinnedFullRes snaps MinLOD immediately.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.fadeDurationMs = 500.0f; // Long fade to prove pinned 3D preview snaps instantly
+        cfg.vramReserveMB = 0;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+
+        // 1. Newly loaded 3D preview texture (forceInitialFullRes = true) starts at Mip 0 immediately.
+        ComPtr<ID3D11Texture2D> previewLoaded;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &previewLoaded,
+            "textures\\weapons\\ebonysword.dds", &*parsedHdr, /*forceInitialFullRes=*/true));
+        REQUIRE(manager.GetTextureMappedTopMip(previewLoaded.Get()) == 0u);
+        REQUIRE(manager.GetTextureCurrentMinLod(previewLoaded.Get()) == 0.0f);
+
+        // 2. Previously coarse texture pinned by a 3D preview promotes and snaps MinLOD to 0.0 immediately!
+        ComPtr<ID3D11Texture2D> previewPromoted;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &previewPromoted,
+            "textures\\armor\\daedric_cuirass.dds", &*parsedHdr, /*forceInitialFullRes=*/false));
+        REQUIRE(manager.GetTextureMappedTopMip(previewPromoted.Get()) == 2u);
+
+        manager.RecordDemand(previewPromoted.Get(), 16384.0f, 1e7f, /*pinnedFullRes=*/true);
+        manager.EndSceneScanPass();
+        REQUIRE(manager.GetTelemetry().pinnedPreviewTextures == 1u);
+
+        for (int i = 0; i < 30 && manager.GetTextureMappedTopMip(previewPromoted.Get()) != 0u; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(previewPromoted.Get()) == 0u);
+        // Must have snapped straight to 0.0f on upload despite 500ms fadeDurationMs!
+        REQUIRE(manager.GetTextureCurrentMinLod(previewPromoted.Get()) == 0.0f);
+
+        previewLoaded.Reset();
+        previewPromoted.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
+}
