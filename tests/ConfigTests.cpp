@@ -73,6 +73,12 @@ ToggleHotkey = 0x7A
     REQUIRE(cfg.IsExcludedPath("Data/Interface/Map.dds"));
     REQUIRE(cfg.IsExcludedPath("textures/custom/hero/shield.dds"));
     REQUIRE_FALSE(cfg.IsExcludedPath("textures/architecture/khajiit_post.dds"));
+
+    // Default exclusions pin loading screens to full resolution.
+    const stt::Config defaults{};
+    REQUIRE(defaults.IsExcludedPath("textures/loadscreenart/dragon.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/tesl-loadingscreens/dragonborn.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/loading/card01.dds"));
 }
 
 TEST_CASE("ComputeAutoPoolBudgetMB scales and clamps sensibly", "[config]")

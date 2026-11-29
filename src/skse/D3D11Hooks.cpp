@@ -33,11 +33,116 @@ namespace stt::skse
 
         std::uint32_t g_mainThreadId = 0;
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
+        std::atomic<std::uint32_t> g_loadingRenderThreadId{ 0 };
+        std::atomic<bool> g_loadingRenderThreadActive{ false };
         std::atomic<bool> g_scannerResetRequested{ false };
+        std::vector<std::string> g_autoLoadScreenExclusions;
         double g_postLoadSettleRemainingSec = 0.5;
         double g_focusSettleRemainingSec = 0.0;
         bool g_wasScanningAllowed = false;
         bool g_wasForeground = true;
+
+        bool IsLoadingOrMenuTransition()
+        {
+            auto* ui = RE::UI::GetSingleton();
+            if (!ui) {
+                return true;
+            }
+            return ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
+        }
+
+        void AppendAutoLoadScreenExclusions(Config& cfg)
+        {
+            for (const auto& ex : g_autoLoadScreenExclusions) {
+                if (std::find(cfg.exclusionSubstrings.begin(), cfg.exclusionSubstrings.end(), ex) ==
+                    cfg.exclusionSubstrings.end()) {
+                    cfg.exclusionSubstrings.push_back(ex);
+                }
+            }
+        }
+
+        // Automatically discovers dedicated loading-screen texture folders from all loaded TESLoadScreen
+        // records (e.g. Echoes of Tamriel, TESL-LoadingScreens, Dear Diary, etc.) so loading screens
+        // always load at full resolution without hardcoding mod names.
+        void HarvestLoadScreenExclusions()
+        {
+            auto* dataHandler = RE::TESDataHandler::GetSingleton();
+            if (!dataHandler) {
+                return;
+            }
+
+            static constexpr std::string_view kGenericWorldFolders[] = {
+                "actors", "animobjects", "architecture", "armor", "characters", "clothes", "clutter",
+                "creatures", "dlc01", "dlc02", "dungeons", "effects", "furniture", "landscape",
+                "magic", "markers", "plants", "props", "rocks", "scb", "sky", "terrain", "traps",
+                "trees", "water", "weapons", "worldobjects"
+            };
+
+            g_autoLoadScreenExclusions.clear();
+            for (auto* ls : dataHandler->GetFormArray<RE::TESLoadScreen>()) {
+                if (!ls || !ls->loadNIFData || !ls->loadNIFData->loadNIF) {
+                    continue;
+                }
+                auto* model = ls->loadNIFData->loadNIF->As<RE::TESModel>();
+                if (!model) {
+                    continue;
+                }
+                std::string path = model->GetModel();
+                if (path.empty()) {
+                    continue;
+                }
+                for (char& c : path) {
+                    if (c == '/') c = '\\';
+                    else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                while (!path.empty() && path.front() == '\\') {
+                    path.erase(path.begin());
+                }
+                if (path.rfind("meshes\\", 0) == 0) {
+                    path.erase(0, 7);
+                }
+                const auto slash = path.find('\\');
+                if (slash == std::string::npos || slash < 3u) {
+                    continue;
+                }
+                const std::string_view topFolder(path.data(), slash);
+                bool isGeneric = false;
+                for (const auto generic : kGenericWorldFolders) {
+                    if (topFolder == generic) {
+                        isGeneric = true;
+                        break;
+                    }
+                }
+                if (isGeneric) {
+                    continue;
+                }
+                std::string texSub = "textures\\";
+                texSub.append(topFolder);
+                texSub.push_back('\\');
+                if (std::find(g_autoLoadScreenExclusions.begin(), g_autoLoadScreenExclusions.end(), texSub) ==
+                    g_autoLoadScreenExclusions.end()) {
+                    g_autoLoadScreenExclusions.push_back(std::move(texSub));
+                }
+            }
+
+            if (!g_autoLoadScreenExclusions.empty()) {
+                AppendAutoLoadScreenExclusions(g_config);
+                if (g_manager.IsSupported()) {
+                    g_manager.ApplyRuntimeConfig(g_config);
+                }
+                std::string joined;
+                for (std::size_t i = 0; i < g_autoLoadScreenExclusions.size(); ++i) {
+                    if (i > 0) joined += ", ";
+                    joined += g_autoLoadScreenExclusions[i];
+                }
+                logger::info(
+                    "[D3D11Hooks] Auto-excluded {} loading-screen texture folder(s): {}",
+                    g_autoLoadScreenExclusions.size(),
+                    joined);
+            }
+        }
 
         bool IsSkyrimForeground() noexcept
         {
@@ -129,12 +234,24 @@ namespace stt::skse
             ID3D11Texture2D** ppTexture2D)
         {
             const auto origFn = g_origCreateTexture2D.load(std::memory_order_acquire);
+            const std::uint32_t curTid = ::GetCurrentThreadId();
+            const bool onLoadingRenderThread =
+                (curTid != 0 && curTid == g_loadingRenderThreadId.load(std::memory_order_relaxed));
+            const bool loadingMenuOpeningOnMain =
+                (curTid == g_mainThreadId &&
+                 !g_loadingRenderThreadActive.load(std::memory_order_acquire) &&
+                 IsLoadingOrMenuTransition());
+
             // M5: Only intercept textures created on our attached Skyrim D3D11 device.
             // H4: Decline new tiled creations while unfocused or in Alt-Tab cooldown.
             // Tier-1 safety: Decline mid-frame synchronous creates on the active render thread
             // (t_holdsRenderFrameLock == true) so a texture created and immediately sampled in the
             // same frame before the next Renderer::Begin DrainPendingInits can never read NULL tiles.
+            // Loading-screen fidelity: Decline tiling for textures created on the loading render thread
+            // or on the main thread while LoadingMenu/MainMenu is opening so loading screens stay full-res.
             if (!t_holdsRenderFrameLock &&
+                !onLoadingRenderThread &&
+                !loadingMenuOpeningOnMain &&
                 device == g_attachedDevice.load(std::memory_order_acquire) &&
                 g_acceptTiledCreations.load(std::memory_order_acquire) &&
                 g_manager.IsSupported() &&
@@ -298,24 +415,26 @@ namespace stt::skse
                     logger::warn("[Hotkey] INI reload warning: {}", warning);
                     ShowToast("TiledTextures: INI reload failed (check log)");
                 } else {
-                    g_manager.ApplyRuntimeConfig(reloaded);
-                    g_scanner.Configure(reloaded);
-                    g_config.statsIntervalSeconds = reloaded.statsIntervalSeconds;
-                    g_config.enableCompaction = reloaded.enableCompaction;
-                    g_config.minResidentDimension = reloaded.minResidentDimension;
-                    g_config.maxResidentDimension = reloaded.maxResidentDimension;
-                    g_config.safetyMultiplier = reloaded.safetyMultiplier;
-                    g_config.lodBias = reloaded.lodBias;
-                    g_config.fadeDurationMs = reloaded.fadeDurationMs;
-                    g_config.evictDelaySeconds = reloaded.evictDelaySeconds;
-                    g_config.uploadBudgetMBPerFrame = reloaded.uploadBudgetMBPerFrame;
-                    g_config.sceneScanBudgetMs = reloaded.sceneScanBudgetMs;
-                    g_config.exclusionSubstrings = reloaded.exclusionSubstrings;
-                    g_config.requireCtrlShift = reloaded.requireCtrlShift;
-                    g_config.statusHotkey = reloaded.statusHotkey;
-                    g_config.toggleHotkey = reloaded.toggleHotkey;
-                    g_config.fadeTestHotkey = reloaded.fadeTestHotkey;
-                    g_config.reloadConfigHotkey = reloaded.reloadConfigHotkey;
+                    Config merged = reloaded;
+                    AppendAutoLoadScreenExclusions(merged);
+                    g_manager.ApplyRuntimeConfig(merged);
+                    g_scanner.Configure(merged);
+                    g_config.statsIntervalSeconds = merged.statsIntervalSeconds;
+                    g_config.enableCompaction = merged.enableCompaction;
+                    g_config.minResidentDimension = merged.minResidentDimension;
+                    g_config.maxResidentDimension = merged.maxResidentDimension;
+                    g_config.safetyMultiplier = merged.safetyMultiplier;
+                    g_config.lodBias = merged.lodBias;
+                    g_config.fadeDurationMs = merged.fadeDurationMs;
+                    g_config.evictDelaySeconds = merged.evictDelaySeconds;
+                    g_config.uploadBudgetMBPerFrame = merged.uploadBudgetMBPerFrame;
+                    g_config.sceneScanBudgetMs = merged.sceneScanBudgetMs;
+                    g_config.exclusionSubstrings = merged.exclusionSubstrings;
+                    g_config.requireCtrlShift = merged.requireCtrlShift;
+                    g_config.statusHotkey = merged.statusHotkey;
+                    g_config.toggleHotkey = merged.toggleHotkey;
+                    g_config.fadeTestHotkey = merged.fadeTestHotkey;
+                    g_config.reloadConfigHotkey = merged.reloadConfigHotkey;
                     const auto toast = std::format(
                         "TiledTextures: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={})",
                         g_config.lodBias,
@@ -325,17 +444,6 @@ namespace stt::skse
                     ShowToast(toast);
                 }
             }
-        }
-
-        bool IsLoadingOrMenuTransition()
-        {
-            auto* ui = RE::UI::GetSingleton();
-            if (!ui) {
-                return true;
-            }
-            return ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
-                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
-                   ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
         }
 
         void MaybeLogTelemetry(std::chrono::steady_clock::time_point now)
@@ -425,12 +533,15 @@ namespace stt::skse
             // after loading/menu AND Alt-Tab focus transitions have settled—giving WDDM/DWM/Streamline/DLSS-G
             // a completely quiet D3D11 context during fullscreen/iFlip transitions.
             if (!onMainThread) {
+                g_loadingRenderThreadId.store(tid, std::memory_order_relaxed);
+                g_loadingRenderThreadActive.store(true, std::memory_order_release);
                 g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
                 g_postLoadSettleRemainingSec = 0.5;
                 g_scannerResetRequested.store(true, std::memory_order_release);
                 g_wasScanningAllowed = false;
             } else {
+                g_loadingRenderThreadActive.store(false, std::memory_order_release);
                 if (g_scannerResetRequested.exchange(false, std::memory_order_acq_rel)) {
                     g_scanner.Reset();
                 }
@@ -604,6 +715,7 @@ namespace stt::skse
                 }
             }
         }
+        HarvestLoadScreenExclusions();
     }
 
     void OnGameStateReset()
