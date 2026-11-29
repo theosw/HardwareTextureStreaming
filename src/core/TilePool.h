@@ -87,7 +87,8 @@ namespace stt
         [[nodiscard]] bool ShouldCompact(std::uint32_t& outTargetEndTile, std::uint32_t minSlackChunks = 2) const noexcept;
 
         // Shrinks the pool by whole trailing chunks that are completely free, keeping at least keepChunks.
-        std::uint32_t TrimIdleChunks(std::uint32_t keepChunks = 1);
+        // When maxChunksToTrim > 0, caps the shrink per call so ResizeTilePool returns VRAM gradually without hitches.
+        std::uint32_t TrimIdleChunks(std::uint32_t keepChunks = 1, std::uint32_t maxChunksToTrim = 0);
 
         [[nodiscard]] std::uint32_t ChunkTiles() const noexcept { return m_chunkTiles; }
 

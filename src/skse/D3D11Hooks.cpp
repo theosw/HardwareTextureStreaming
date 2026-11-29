@@ -131,7 +131,11 @@ namespace stt::skse
             const auto origFn = g_origCreateTexture2D.load(std::memory_order_acquire);
             // M5: Only intercept textures created on our attached Skyrim D3D11 device.
             // H4: Decline new tiled creations while unfocused or in Alt-Tab cooldown.
-            if (device == g_attachedDevice.load(std::memory_order_acquire) &&
+            // Tier-1 safety: Decline mid-frame synchronous creates on the active render thread
+            // (t_holdsRenderFrameLock == true) so a texture created and immediately sampled in the
+            // same frame before the next Renderer::Begin DrainPendingInits can never read NULL tiles.
+            if (!t_holdsRenderFrameLock &&
+                device == g_attachedDevice.load(std::memory_order_acquire) &&
                 g_acceptTiledCreations.load(std::memory_order_acquire) &&
                 g_manager.IsSupported() &&
                 g_manager.IsCandidateForTiled(desc, initialData)) {

@@ -13,7 +13,7 @@ namespace stt
         // [General]
         bool enabled = true;
         std::string logLevel = "info";
-        double statsIntervalSeconds = 15.0;
+        double statsIntervalSeconds = 60.0;
 
         // [TilePool]
         std::uint32_t poolBudgetMB = 0; // 0 = auto-size from dedicated VRAM
@@ -53,7 +53,7 @@ namespace stt
 
         // [Debug]
         bool compatibilityProbeOnly = false;
-        bool requireCtrlShift = false;
+        bool requireCtrlShift = true;
         std::uint32_t statusHotkey = 0x77;       // VK_F8
         std::uint32_t toggleHotkey = 0x79;       // VK_F10
         std::uint32_t fadeTestHotkey = 0x21;     // VK_PRIOR (Page Up)

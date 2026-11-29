@@ -304,7 +304,7 @@ namespace stt
         return reclaimed;
     }
 
-    std::uint32_t TilePool::TrimIdleChunks(std::uint32_t keepChunks)
+    std::uint32_t TilePool::TrimIdleChunks(std::uint32_t keepChunks, std::uint32_t maxChunksToTrim)
     {
         if (m_freeRanges.empty()) {
             return 0;
@@ -317,6 +317,12 @@ namespace stt
         // Shrink to a whole-chunk boundary at or above the start of the free tail.
         std::uint32_t newTiles = ((tail.start + m_chunkTiles - 1u) / m_chunkTiles) * m_chunkTiles;
         newTiles = std::max(newTiles, std::min(keepTiles, m_poolTiles));
+        if (maxChunksToTrim > 0) {
+            const std::uint32_t maxTrimTiles = maxChunksToTrim * m_chunkTiles;
+            if (m_poolTiles > maxTrimTiles) {
+                newTiles = std::max(newTiles, m_poolTiles - maxTrimTiles);
+            }
+        }
         if (newTiles >= m_poolTiles) {
             return 0;
         }

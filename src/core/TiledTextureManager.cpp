@@ -22,8 +22,9 @@ namespace stt
         // D3D11_QUERY_EVENT confirms GPU retirement (safely exceeding DLSS-G's
         // SetMaximumFrameLatency=4 + generated frames and Alt-Tab stalls).
         constexpr std::uint64_t kTileReclaimFenceFrames = 8;
-        constexpr std::uint64_t kTrimShrinkCooldownFrames = 180;
+        constexpr std::uint64_t kTrimShrinkCooldownFrames = 120;
         constexpr std::uint64_t kCompactPostPromoCooldownFrames = 120;
+        constexpr std::uint32_t kMaxTrimChunksPerStep = 2;
 
         class DestroySentinel final : public IUnknown
         {
@@ -1809,11 +1810,11 @@ namespace stt
             return;
         }
 
-        // Trim completely free trailing chunks only when no deferred frees are still pending
-        // and outside the shrink cooldown window so ResizeTilePool never churns WDDM VRAM.
+        // Trim completely free trailing chunks gradually (at most kMaxTrimChunksPerStep = 128 MiB per step)
+        // when no deferred frees are pending so ResizeTilePool returns VRAM smoothly without driver hitches.
         if (m_tilePool.GetStats().pendingFreeTiles == 0 &&
             (m_lastTrimFrame == 0 || m_frameIndex >= m_lastTrimFrame + kTrimShrinkCooldownFrames)) {
-            if (m_tilePool.TrimIdleChunks(1) > 0) {
+            if (m_tilePool.TrimIdleChunks(1, kMaxTrimChunksPerStep) > 0) {
                 m_lastTrimFrame = m_frameIndex;
             }
         }

@@ -117,8 +117,15 @@ TEST_CASE("TilePool AllocateBelow and ShouldCompact enable tail eviction and shr
     REQUIRE(relocated->spans.front().startTile == 0);
 
     pool.FreeImmediate(allocs[5]);
-    const auto trimmed = pool.TrimIdleChunks(1);
-    REQUIRE(trimmed == 1280); // 5 chunks reclaimed!
+    // Gradual trim caps how many chunks ResizeTilePool drops per call.
+    const auto trimmedStep = pool.TrimIdleChunks(1, 2);
+    REQUIRE(trimmedStep == 512); // 2 chunks (128 MiB) reclaimed on first step
+    REQUIRE(pool.GetStats().chunkCount == 4);
+    REQUIRE(pool.GetStats().allocatedPoolTiles == 1024);
+
+    // Remaining idle chunks trim cleanly on subsequent calls.
+    const auto trimmedRest = pool.TrimIdleChunks(1);
+    REQUIRE(trimmedRest == 768); // Remaining 3 chunks reclaimed!
     REQUIRE(pool.GetStats().chunkCount == 1);
     REQUIRE(pool.GetStats().allocatedPoolTiles == 256);
 }
