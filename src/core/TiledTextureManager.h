@@ -387,6 +387,7 @@ namespace stt
         VramQueryCallback m_vramQueryOverride;
         VramSnapshot m_lastVramSnapshot{};
         double m_lastVramPollElapsed = -10.0;
+        double m_lastReserveStateChangeElapsed = -60.0;
         std::atomic<bool> m_vramReserveEngaged{ true };
         std::atomic<std::uint32_t> m_lastPassPinnedCount{ 0 };
         Config m_config{};

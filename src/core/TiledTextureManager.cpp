@@ -170,6 +170,7 @@ namespace stt
         m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
         m_reservedInitTiles = 0;
         m_lastVramPollElapsed = -10.0;
+        m_lastReserveStateChangeElapsed = -60.0;
         m_vramReserveEngaged.store(m_config.vramReserveMB == 0, std::memory_order_release);
         UpdateVramReserveState(/*forceQuery=*/true);
 
@@ -244,6 +245,7 @@ namespace stt
             m_hasAdapterLuid = false;
             m_lastVramSnapshot = {};
             m_lastVramPollElapsed = -10.0;
+            m_lastReserveStateChangeElapsed = -60.0;
             m_vramReserveEngaged.store(true, std::memory_order_release);
             m_lastPassPinnedCount.store(0, std::memory_order_relaxed);
             m_context2.Reset();
@@ -1055,8 +1057,8 @@ namespace stt
             (m_config.vramReserveMB > 0u) && !m_vramReserveEngaged.load(std::memory_order_relaxed);
         const std::uint32_t poolUsed = m_cachedPoolUsedTiles.load(std::memory_order_relaxed);
         const std::uint32_t poolBudget = m_cachedPoolBudgetTiles.load(std::memory_order_relaxed);
-        const bool poolCanRefill =
-            (poolBudget > 0u) && (static_cast<std::uint64_t>(poolUsed) * 100ull < static_cast<std::uint64_t>(poolBudget) * 70ull);
+        const bool poolCanBoost =
+            (poolBudget > 0u) && (static_cast<std::uint64_t>(poolUsed) * 100ull < static_cast<std::uint64_t>(poolBudget) * 65ull);
         ScanPassSummary summary{};
         std::uint32_t pinnedPreviewCount = 0;
 
@@ -1080,21 +1082,21 @@ namespace stt
             } else if (e.seenThisPass) {
                 ++summary.seenTextures;
                 const std::uint32_t maxDim = std::max(e.width, e.height);
+                // In VRAM-reserve idle mode, apply a gentle quality boost (-0.5 LOD bias) when pool
+                // headroom is abundant (< 65%) and NEVER request evictions—avoiding blindly cramming
+                // 6-8 GiB of distant Mip-0 textures into the 3840 MiB D3D11 single tile pool.
+                const float effectiveLodBias = (reserveIdle && poolCanBoost)
+                    ? (m_config.lodBias - 0.5f)
+                    : m_config.lodBias;
                 std::uint32_t desired = ComputeTargetMip(
                     maxDim,
                     e.alwaysResidentMip,
                     e.minAllowedMip,
                     e.passMaxRequiredPx,
-                    m_config.lodBias,
+                    effectiveLodBias,
                     e.mappedTopMip);
                 if (reserveIdle) {
-                    // In VRAM-reserve idle state (abundant free VRAM), refill seen textures toward full
-                    // allowed res while pool headroom is comfortable, and never request eviction.
-                    if (poolCanRefill) {
-                        desired = e.minAllowedMip;
-                    } else {
-                        desired = std::min(desired, e.mappedTopMip);
-                    }
+                    desired = std::min(desired, e.mappedTopMip);
                     e.lastNeededHighTime = m_elapsedSeconds;
                 }
                 e.targetMip = desired;
@@ -1954,24 +1956,35 @@ namespace stt
                     nextEngaged = true;
                 }
             } else {
-                if (snap.freeBytes >= (reserveBytes + refillGapBytes) && snap.demotedBytes == 0u && poolPressure < 0.70) {
+                // Hold engaged for at least 10 seconds (unless forceQuery from config change / test init)
+                // and require wider pool headroom (< 60%) so the gate never oscillates near the pool cap.
+                constexpr double kMinEngageHoldSeconds = 10.0;
+                const bool holdElapsed =
+                    forceQuery || ((m_elapsedSeconds - m_lastReserveStateChangeElapsed) >= kMinEngageHoldSeconds);
+                if (holdElapsed &&
+                    snap.freeBytes >= (reserveBytes + refillGapBytes) &&
+                    snap.demotedBytes == 0u &&
+                    poolPressure < 0.60) {
                     nextEngaged = false;
                 }
             }
         }
 
         m_vramReserveEngaged.store(nextEngaged, std::memory_order_release);
-        if (nextEngaged != wasEngaged && snap.valid) {
-            constexpr double kMiB = 1024.0 * 1024.0;
-            spdlog::info(
-                "[TiledTextures] VRAM-reserve gate {} (free={:.0f} MiB, usage={:.0f}/{:.0f} MiB, demoted={:.0f} MiB, reserve={} MiB +{} MiB gap)",
-                nextEngaged ? "ENGAGED" : "DISENGAGED",
-                static_cast<double>(snap.freeBytes) / kMiB,
-                static_cast<double>(snap.usageBytes) / kMiB,
-                static_cast<double>(snap.budgetBytes) / kMiB,
-                static_cast<double>(snap.demotedBytes) / kMiB,
-                m_config.vramReserveMB,
-                m_config.vramRefillGapMB);
+        if (nextEngaged != wasEngaged) {
+            m_lastReserveStateChangeElapsed = m_elapsedSeconds;
+            if (snap.valid) {
+                constexpr double kMiB = 1024.0 * 1024.0;
+                spdlog::info(
+                    "[TiledTextures] VRAM-reserve gate {} (free={:.0f} MiB, usage={:.0f}/{:.0f} MiB, demoted={:.0f} MiB, reserve={} MiB +{} MiB gap)",
+                    nextEngaged ? "ENGAGED" : "DISENGAGED",
+                    static_cast<double>(snap.freeBytes) / kMiB,
+                    static_cast<double>(snap.usageBytes) / kMiB,
+                    static_cast<double>(snap.budgetBytes) / kMiB,
+                    static_cast<double>(snap.demotedBytes) / kMiB,
+                    m_config.vramReserveMB,
+                    m_config.vramRefillGapMB);
+            }
         }
     }
 

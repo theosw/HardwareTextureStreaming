@@ -1213,15 +1213,30 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         REQUIRE(manager.IsVramReserveEngaged());
 
-        // 4. Abundant VRAM again (2500 MiB >= 2048 MiB) -> DISENGAGED and seen texture refills to Mip 0!
+        // 4. Abundant VRAM again (2500 MiB >= 2048 MiB): stays ENGAGED during 10s hold cooldown (anti-oscillation!),
+        //    then DISENGAGES once hold time elapses!
         fakeFreeMB.store(2500);
         for (int i = 0; i < 6; ++i) {
             manager.TickRenderThread(0.2);
         }
+        REQUIRE(manager.IsVramReserveEngaged());
+        for (int i = 0; i < 55; ++i) {
+            manager.TickRenderThread(0.2);
+        }
         REQUIRE_FALSE(manager.IsVramReserveEngaged());
 
-        // Record even low distance demand on texIdle: reserve-idle refills seen textures to Mip 0.
+        // Distant texture (128px demand) is NOT blindly promoted to Mip 0 (prevents 3840 MiB pool overflow),
+        // while a moderately close texture (700px demand) gets the -0.5 LOD bias boost and promotes to Mip 0!
         manager.RecordDemand(texIdle.Get(), 128.0f, 1.0f, false);
+        manager.EndSceneScanPass();
+        for (int i = 0; i < 10; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(texIdle.Get()) == 2u);
+
+        manager.RecordDemand(texIdle.Get(), 700.0f, 10.0f, false);
         manager.EndSceneScanPass();
         for (int i = 0; i < 30 && manager.GetTextureMappedTopMip(texIdle.Get()) != 0u; ++i) {
             manager.TickRenderThread(0.016);
