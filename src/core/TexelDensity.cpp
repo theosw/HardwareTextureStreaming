@@ -223,8 +223,9 @@ namespace stt
         }
 
         const float projectedPx = (effectiveWorldSpan * screenScale) / surfaceDist;
-        // Objects behind the camera still retain reduced demand so quick 180-degree turns don't starve nearby props.
-        const float behindWeight = out.inFront ? 1.0f : 0.60f;
+        // Objects behind the camera retain 75% demand so looking around in dense cities does not
+        // knock nearby textures across a mip boundary and trigger evict/re-promote ping-pong.
+        const float behindWeight = out.inFront ? 1.0f : 0.75f;
         out.requiredPixels = projectedPx * std::max(0.25f, safetyMultiplier) * behindWeight;
 
         // Priority combines projected pixels with view-center weighting and proximity boost.

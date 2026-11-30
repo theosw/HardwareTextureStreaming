@@ -444,6 +444,8 @@ namespace stt
         std::vector<Microsoft::WRL::ComPtr<ID3D11Query>> m_freeGpuQueries;
         double m_elapsedSeconds = 0.0;
         std::atomic<double> m_elapsedSecondsAtomic{ 0.0 };
+        double m_lastPassEndElapsed = 0.0;
+        double m_lastPassDurationSec = 0.0;
         Microsoft::WRL::ComPtr<ID3D11Buffer> m_compactScratchBuffer;
         std::uint32_t m_compactScratchTiles = 0;
         std::uint64_t m_lastCompactionFrame = 0;

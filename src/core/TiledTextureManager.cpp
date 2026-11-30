@@ -169,6 +169,8 @@ namespace stt
         m_cachedPoolBudgetTiles.store(m_tilePool.GetStats().budgetTiles, std::memory_order_relaxed);
         m_cachedPoolUsedTiles.store(0, std::memory_order_relaxed);
         m_reservedInitTiles = 0;
+        m_lastPassEndElapsed = 0.0;
+        m_lastPassDurationSec = 0.0;
         m_lastVramPollElapsed = -10.0;
         m_lastReserveStateChangeElapsed = -60.0;
         m_vramReserveEngaged.store(m_config.vramReserveMB == 0, std::memory_order_release);
@@ -1052,6 +1054,15 @@ namespace stt
     void TiledTextureManager::EndSceneScanPass(ScanPassSummary* outSummary)
     {
         std::scoped_lock lk(m_entriesMutex);
+        if (m_lastPassEndElapsed > 0.0 && m_elapsedSeconds > m_lastPassEndElapsed) {
+            const double passDt = m_elapsedSeconds - m_lastPassEndElapsed;
+            if (passDt <= 20.0) {
+                m_lastPassDurationSec = (m_lastPassDurationSec > 0.0)
+                    ? (m_lastPassDurationSec * 0.5 + passDt * 0.5)
+                    : passDt;
+            }
+        }
+        m_lastPassEndElapsed = m_elapsedSeconds;
         const bool active = m_streamingEnabled.load(std::memory_order_relaxed) && !m_config.compatibilityProbeOnly;
         const bool reserveIdle =
             (m_config.vramReserveMB > 0u) && !m_vramReserveEngaged.load(std::memory_order_relaxed);
@@ -1599,32 +1610,48 @@ namespace stt
             return;
         }
 
-        // Scale eviction delay by pool pressure: keep textures warm 2x longer when >55% of pool budget
-        // is free (prevents spin-around disk/upload churn), and tighten smoothly to 0.5x above 75% usage.
+        // Scale eviction delay by pool pressure: keep textures warm 2x longer when >50% of pool budget
+        // is free, 1x at 75%, and tighten smoothly to 0.6x only above 90% usage.
+        // Also floor effectiveEvictDelay at 1.5x the measured scene-pass duration so huge 55k-node
+        // cities (Solitude/Whiterun) never evict textures faster than a single scan pass completes.
         const auto poolStats = m_tilePool.GetStats();
         const double pressure = (poolStats.budgetTiles > 0)
             ? static_cast<double>(poolStats.liveTiles + poolStats.pendingFreeTiles) / static_cast<double>(poolStats.budgetTiles)
             : 1.0;
         double delayScale = 1.0;
-        if (pressure <= 0.45) {
+        if (pressure <= 0.50) {
             delayScale = 2.0;
-        } else if (pressure >= 0.75) {
-            delayScale = 0.5;
+        } else if (pressure <= 0.75) {
+            const double t = (pressure - 0.50) / (0.75 - 0.50);
+            delayScale = 2.0 - 1.0 * t;
+        } else if (pressure >= 0.90) {
+            delayScale = 0.6;
         } else {
-            const double t = (pressure - 0.45) / (0.75 - 0.45);
-            delayScale = 2.0 - 1.5 * t;
+            const double t = (pressure - 0.75) / (0.90 - 0.75);
+            delayScale = 1.0 - 0.4 * t;
         }
-        const double effectiveEvictDelay = m_config.evictDelaySeconds * delayScale;
+        const double passFloorSec = std::clamp(m_lastPassDurationSec * 1.5, 0.0, 15.0);
+        const double effectiveEvictDelay = std::max(m_config.evictDelaySeconds * delayScale, passFloorSec);
+
+        // Spread cold evictions across frames (<= 8 textures/frame) so EndSceneScanPass in dense cities
+        // never triggers a single-frame burst of 100+ UpdateTileMappings calls.
+        constexpr std::uint32_t kMaxEvictionsPerFrame = 8u;
+        std::uint32_t evictedThisFrame = 0;
 
         std::scoped_lock lk(m_entriesMutex);
         for (auto& [id, entryPtr] : m_entries) {
+            if (evictedThisFrame >= kMaxEvictionsPerFrame) {
+                break;
+            }
             auto& e = *entryPtr;
             if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu || e.excluded) {
                 continue;
             }
             if (e.targetMip > e.mappedTopMip &&
                 (m_elapsedSeconds - e.lastNeededHighTime) >= effectiveEvictDelay) {
-                EvictEntryToMip(e, e.targetMip);
+                if (EvictEntryToMip(e, e.targetMip)) {
+                    ++evictedThisFrame;
+                }
             }
         }
     }
