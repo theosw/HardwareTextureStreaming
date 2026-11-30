@@ -32,6 +32,7 @@ namespace stt::skse
 
         [[nodiscard]] std::uint64_t CompletedPasses() const noexcept { return m_completedPasses; }
         [[nodiscard]] double LastStepMs() const noexcept { return m_lastStepMs; }
+        [[nodiscard]] bool IsInPostResetBurst() const noexcept { return m_postResetBurst; }
 
     private:
         struct CameraDiagnostics

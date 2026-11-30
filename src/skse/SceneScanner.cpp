@@ -775,10 +775,10 @@ namespace stt::skse
             }
         }
 
-        // First pass after a load/cell transition gets a short 2.0 ms/frame burst so nearby exterior
-        // textures sharpen quickly right after loading instead of waiting 2-3 seconds for Pass #1.
+        // First pass after a load/cell transition gets a 4.0 ms/frame burst (mostly hidden behind
+        // Skyrim's post-load FaderMenu fade-in) so nearby textures sharpen before the fade clears.
         const double stepBudgetMs = m_postResetBurst
-            ? std::max(m_config.sceneScanBudgetMs, 2.0)
+            ? std::max(m_config.sceneScanBudgetMs, 4.0)
             : m_config.sceneScanBudgetMs;
         const auto budgetNs = static_cast<std::int64_t>(stepBudgetMs * 1'000'000.0);
         std::uint32_t visited = 0;

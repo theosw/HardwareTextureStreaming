@@ -40,7 +40,8 @@ namespace stt::skse
         std::atomic<bool> g_scannerResetRequested{ false };
         std::mutex g_configMutex;
         std::vector<std::string> g_autoLoadScreenExclusions;
-        double g_postLoadSettleRemainingSec = 0.5;
+        constexpr double kPostLoadSettleSec = 0.10;
+        double g_postLoadSettleRemainingSec = kPostLoadSettleSec;
         double g_focusSettleRemainingSec = 0.0;
         bool g_wasScanningAllowed = false;
         bool g_wasForeground = true;
@@ -51,9 +52,16 @@ namespace stt::skse
             if (!ui) {
                 return true;
             }
+            // Do NOT pause during FaderMenu: LoadingMenu has already finished and the world is live
+            // behind the fade-from-black overlay, making it the ideal window to promote nearby textures.
             return ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
-                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
-                   ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
+                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME);
+        }
+
+        bool IsFaderMenuOpen()
+        {
+            auto* ui = RE::UI::GetSingleton();
+            return ui && ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
         }
 
         bool Is3DPreviewMenuOpen()
@@ -552,7 +560,9 @@ namespace stt::skse
                 g_loadingRenderThreadActive.store(true, std::memory_order_release);
                 g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
-                g_postLoadSettleRemainingSec = 0.5;
+                g_manager.SetLoadBurstMode(false);
+                g_manager.SetSnapFades(false);
+                g_postLoadSettleRemainingSec = kPostLoadSettleSec;
                 g_scannerResetRequested.store(true, std::memory_order_release);
                 g_wasScanningAllowed = false;
             } else {
@@ -574,8 +584,9 @@ namespace stt::skse
                         g_wasForeground = true;
                         g_focusSettleRemainingSec = 3.0;
                     } else if (rawDtSec > 0.5 && g_wasScanningAllowed) {
-                        logger::info("[D3D11Hooks] Detected {:.2f}s frame stall; holding streaming/compaction quiet for 3.0s", rawDtSec);
-                        g_focusSettleRemainingSec = 3.0;
+                        // In-focus stalls (e.g. saves/menus) do not need the 3.0s Alt-Tab DWM cooldown.
+                        logger::info("[D3D11Hooks] Detected {:.2f}s frame stall; holding streaming quiet for 0.25s", rawDtSec);
+                        g_focusSettleRemainingSec = std::max(g_focusSettleRemainingSec, 0.25);
                     }
                 }
 
@@ -586,12 +597,15 @@ namespace stt::skse
                     std::memory_order_release);
 
                 const bool inTransition = IsLoadingOrMenuTransition();
+                const bool faderOpen = !inTransition && IsFaderMenuOpen();
                 g_previewMenuOpen.store(!inTransition && Is3DPreviewMenuOpen(), std::memory_order_relaxed);
                 if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
+                    g_manager.SetLoadBurstMode(false);
+                    g_manager.SetSnapFades(false);
                     if (inTransition) {
-                        g_postLoadSettleRemainingSec = 0.5;
+                        g_postLoadSettleRemainingSec = kPostLoadSettleSec;
                         if (g_wasScanningAllowed) {
                             g_scanner.Reset();
                             g_wasScanningAllowed = false;
@@ -601,19 +615,25 @@ namespace stt::skse
                     g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
+                    g_manager.SetLoadBurstMode(false);
+                    g_manager.SetSnapFades(false);
                 } else if (g_focusSettleRemainingSec > 0.0) {
                     g_focusSettleRemainingSec = std::max(0.0, g_focusSettleRemainingSec - dtSec);
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
+                    g_manager.SetLoadBurstMode(false);
+                    g_manager.SetSnapFades(false);
                 } else {
                     if (!g_wasScanningAllowed) {
-                        logger::info("[D3D11Hooks] Gameplay settled on main thread {}; enabling scene scanner and async I/O", tid);
+                        logger::info("[D3D11Hooks] Gameplay settled on main thread {} (fader={}); enabling scene scanner and async I/O", tid, faderOpen);
                         g_wasScanningAllowed = true;
                     }
                     g_manager.SetAllowExistingTextureOps(true);
                     g_manager.SetIoPaused(false);
+                    g_manager.SetSnapFades(faderOpen);
                     PollDebugHotkeys();
                     g_scanner.Step(g_manager);
+                    g_manager.SetLoadBurstMode(faderOpen || g_scanner.IsInPostResetBurst());
                 }
             }
 

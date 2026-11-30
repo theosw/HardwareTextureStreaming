@@ -205,6 +205,11 @@ namespace stt
         [[nodiscard]] std::optional<std::uint32_t> GetTextureMappedTopMip(ID3D11Texture2D* texture) const;
         [[nodiscard]] std::optional<TextureDiagInfo> GetTextureDiagInfo(ID3D11Texture2D* texture) const;
 
+        // Enables higher per-frame upload throughput (24 MiB/frame) right after load/cell transitions
+        // so visible textures around the player finish sharpening before the post-load fade-in clears.
+        void SetLoadBurstMode(bool burst) noexcept { m_loadBurstMode.store(burst, std::memory_order_release); }
+        void SetSnapFades(bool snap) noexcept { m_snapFades.store(snap, std::memory_order_release); }
+
         // Marks the current thread as the render thread (used by Initialize and hooks).
         void SetRenderThreadId(std::uint32_t threadId) noexcept { m_renderThreadId.store(threadId, std::memory_order_relaxed); }
 
@@ -401,6 +406,8 @@ namespace stt
         std::atomic<bool> m_deferAllGpuInits{ false };
         std::atomic<bool> m_ioPaused{ false };
         std::atomic<bool> m_allowExistingTextureOps{ true };
+        std::atomic<bool> m_loadBurstMode{ false };
+        std::atomic<bool> m_snapFades{ false };
         std::atomic<std::uint32_t> m_renderThreadId{ 0 };
         std::atomic<bool> m_shutdown{ false };
 

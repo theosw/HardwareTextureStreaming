@@ -26,7 +26,7 @@ namespace stt
         std::uint32_t maxResidentDimension = 0; // 0 = uncapped
         float safetyMultiplier = 1.35f;
         float lodBias = 0.0f;
-        float fadeDurationMs = 150.0f;
+        float fadeDurationMs = 90.0f;
         double evictDelaySeconds = 8.0;
         double uploadBudgetMBPerFrame = 8.0;
         double sceneScanBudgetMs = 0.50;

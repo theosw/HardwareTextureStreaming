@@ -1287,7 +1287,11 @@ namespace stt
             return;
         }
 
-        const auto budgetBytes = static_cast<std::uint64_t>(m_config.uploadBudgetMBPerFrame * 1024.0 * 1024.0);
+        const double effectiveUploadMB = m_loadBurstMode.load(std::memory_order_relaxed)
+            ? std::max(m_config.uploadBudgetMBPerFrame, 24.0)
+            : m_config.uploadBudgetMBPerFrame;
+        const auto budgetBytes = static_cast<std::uint64_t>(effectiveUploadMB * 1024.0 * 1024.0);
+        const bool snapAllFades = m_snapFades.load(std::memory_order_relaxed);
         std::uint64_t uploadedBytes = 0;
         std::deque<CompletedRead> deferred;
 
@@ -1432,8 +1436,8 @@ namespace stt
                 m_context2->TiledResourceBarrier(e.texture, e.texture);
                 e.mappedTopMip = newTopMip;
                 // Keep currentMinLod where it was so AdvanceMinLodFades smoothly interpolates down to newTopMip!
-                // If fadeDurationMs == 0 or this texture was pinned by a 3D menu preview, snap sharp immediately.
-                if (m_config.fadeDurationMs <= 0.0f || e.snapNextFade) {
+                // If fadeDurationMs == 0, FaderMenu is fading from black, or this texture was pinned by a 3D menu preview, snap sharp immediately.
+                if (m_config.fadeDurationMs <= 0.0f || snapAllFades || e.snapNextFade) {
                     e.currentMinLod = static_cast<float>(e.mappedTopMip);
                     m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
                     if (e.mappedTopMip <= e.minAllowedMip) {
