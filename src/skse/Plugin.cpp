@@ -27,9 +27,9 @@ namespace
                 &self) &&
             ::GetModuleFileNameW(self, modulePath, MAX_PATH) > 0) {
             auto p = std::filesystem::path(modulePath);
-            return p.parent_path() / L"SkyrimTiledTextures.ini";
+            return p.parent_path() / L"HardwareTextureStreaming.ini";
         }
-        return std::filesystem::path(L"Data\\SKSE\\Plugins\\SkyrimTiledTextures.ini");
+        return std::filesystem::path(L"Data\\SKSE\\Plugins\\HardwareTextureStreaming.ini");
     }
 
     void InitializeLogging(std::string_view logLevel)

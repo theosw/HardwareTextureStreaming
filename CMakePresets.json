@@ -8,7 +8,7 @@
   "configurePresets": [
     {
       "name": "default",
-      "displayName": "SkyrimTiledTextures (SE 1.5.97 + AE 1.6.x via TRP_DEPENDENCY_ROOT)",
+      "displayName": "HardwareTextureStreaming (SE 1.5.97 + AE 1.6.x via TRP_DEPENDENCY_ROOT)",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/out/build/default",
@@ -40,7 +40,7 @@
       "configurePreset": "default",
       "configuration": "Release",
       "targets": [
-        "SkyrimTiledTexturesTests"
+        "HardwareTextureStreamingTests"
       ]
     },
     {
@@ -48,7 +48,7 @@
       "configurePreset": "default",
       "configuration": "Release",
       "targets": [
-        "SkyrimTiledTextures"
+        "HardwareTextureStreaming"
       ]
     }
   ]

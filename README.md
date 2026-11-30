@@ -1,32 +1,32 @@
-# SkyrimTiledTextures (v0.1.0-beta)
+# Hardware Texture Streaming (v0.1.0-beta)
 
-D3D11.2 **Tiled Resource** (`D3D11_RESOURCE_MISC_TILED` + `SetResourceMinLOD`) mipmap streaming plugin for Skyrim Special Edition (1.5.97) and Anniversary Edition (1.6.x).
+D3D11.2 **Hardware Texture Streaming** (`D3D11_RESOURCE_MISC_TILED` + `SetResourceMinLOD`) SKSE plugin for Skyrim Special Edition (1.5.97) and Anniversary Edition (1.6.x).
 
-Cuts texture VRAM usage in heavy 2K/4K modlists (typically **4–9 GiB saved** in LoreRim) by keeping distant/off-screen textures at 256px and smoothly streaming full-resolution mips in on demand using real screen-space UV texel density.
+Cuts texture VRAM usage in heavy 2K/4K modlists (typically **4–8 GiB saved** in LoreRim) by keeping distant/off-screen textures at 256px and smoothly streaming full-resolution mips in on demand using real screen-space UV texel density.
 
 ## Installation
 
-Install like any standard SKSE64 plugin (MO2 / Vortex) so `SkyrimTiledTextures.dll` and `SkyrimTiledTextures.ini` land in `Data/SKSE/Plugins/`.
+Install like any standard SKSE64 plugin (MO2 / Vortex) so `HardwareTextureStreaming.dll` and `HardwareTextureStreaming.ini` land in `Data/SKSE/Plugins/`.
 
 - **Requirements**: SKSE64 + Address Library for SKSE Plugins (SE 1.5.97 or AE 1.6.x), and a DirectX 11.2 Tiled Resources capable GPU (virtually all NVIDIA Maxwell+, AMD GCN+, and Intel Gen9+ GPUs).
-- **Optional in-game UI**: Automatically registers a live settings & VRAM telemetry menu when **SKSE Menu Framework** is installed (zero hard dependency; works cleanly with INI/hotkeys alone too).
+- **Optional in-game UI**: Automatically registers a live settings & VRAM telemetry menu (**Hardware Texture Streaming**) when **SKSE Menu Framework** is installed (zero hard dependency; works cleanly with INI/hotkeys alone too).
 - **Zero manual setup required**: `PoolBudgetMB = 0` automatically sizes the tile pool to 35% of dedicated GPU VRAM (clamped `512..3840 MiB`). Optionally enable `VramReserveMB > 0` in the menu or INI to keep streaming idle until free GPU VRAM drops below your reserve.
-- **Full-res loading screens & 3D menu previews**: Automatically detects `TESLoadScreen` mod texture folders and keeps 3D item previews (Inventory, Barter, Container, Crafting, Magic, Book, Lockpicking) at full resolution with instant MinLOD snap.
+- **Full-res loading screens & 3D menu previews**: Automatically detects dedicated `TESLoadScreen` mod texture packs and keeps 3D item previews (Inventory, Barter, Container, Crafting, Magic, Book, Lockpicking) at full resolution with instant MinLOD snap.
 
 ## In-Game Hotkeys
 
-By default `RequireCtrlShift = true` in `SkyrimTiledTextures.ini` to avoid conflicts with other mods:
+By default `RequireCtrlShift = true` in `HardwareTextureStreaming.ini` to avoid conflicts with other mods:
 
-- **`Ctrl + Shift + F8`**: Show HUD VRAM/savings toast and write a scene + crosshair-target diagnostic to `Documents/My Games/Skyrim Special Edition/SKSE/SkyrimTiledTextures.log`.
+- **`Ctrl + Shift + F8`**: Show HUD VRAM/savings toast and write a scene + crosshair-target diagnostic to `Documents/My Games/Skyrim Special Edition/SKSE/HardwareTextureStreaming.log`.
 - **`Ctrl + Shift + F10`**: Toggle streaming **ON / PAUSED (Full-Res)** for instant A/B visual and VRAM comparison.
 - **`Ctrl + Shift + Page Up`**: Trigger a smooth `SetResourceMinLOD` fade sweep across all tracked textures.
-- **`Ctrl + Shift + Page Down`**: Hot-reload `SkyrimTiledTextures.ini` live without restarting Skyrim.
+- **`Ctrl + Shift + Page Down`**: Hot-reload `HardwareTextureStreaming.ini` live without restarting Skyrim.
 
 ## Beta Status & Troubleshooting
 
 - **Tested**: Skyrim AE 1.6.1170, LoreRim + ENB + TheosRenderPipeline (DLSS-G), RTX 4080 SUPER (5120×1440).
 - **Feedback welcome**: Community Shaders, SE 1.5.97, AMD/Intel D3D11.2 drivers, and 8–12 GiB VRAM cards.
-- **If an object looks blurry close up**: Aim your crosshair directly at it, press **`Ctrl + Shift + F8`**, and share the `[SceneScanner]` lines from `SkyrimTiledTextures.log`.
+- **If an object looks blurry close up**: Aim your crosshair directly at it, press **`Ctrl + Shift + F8`**, and share the `[SceneScanner]` lines from `HardwareTextureStreaming.log`.
 - **Compatibility isolation**: Set `CompatibilityProbeOnly = true` in `[Debug]` to test D3D11.2 tiled resources at full resolution with eviction disabled.
 
 ## How it works

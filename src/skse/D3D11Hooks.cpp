@@ -428,7 +428,7 @@ namespace stt::skse
                 const double residentMB = static_cast<double>(t.residentMipBytes) / (1024.0 * 1024.0);
                 const double savedMB = std::max(0.0, fullMB - residentMB);
                 const auto toast = std::format(
-                    "TiledTextures: {} | Pool {:.0f}/{:.0f} MiB | Saved {:.0f} MiB | Tracked {}",
+                    "HardwareTextureStreaming: {} | Pool {:.0f}/{:.0f} MiB | Saved {:.0f} MiB | Tracked {}",
                     t.streamingActive ? "ON" : "PAUSED",
                     t.pool.LiveMB(),
                     t.pool.PoolMB(),
@@ -444,8 +444,8 @@ namespace stt::skse
                 const bool next = !g_manager.IsStreamingEnabled();
                 g_manager.SetStreamingEnabled(next);
                 const auto toast = next
-                    ? std::string("TiledTextures: Streaming ON")
-                    : std::string("TiledTextures: Streaming PAUSED (Full-Res)");
+                    ? std::string("HardwareTextureStreaming: Streaming ON")
+                    : std::string("HardwareTextureStreaming: Streaming PAUSED (Full-Res)");
                 logger::info("[Hotkey] {}", toast);
                 g_scanner.RequestDiagnosticLog();
                 g_scanner.LogCrosshairDiagnostic(g_manager);
@@ -455,14 +455,14 @@ namespace stt::skse
             if (checkRisingEdge(g_config.fadeTestHotkey, g_prevFadeTestKeyDown)) {
                 g_manager.TriggerFadeTestSweep();
                 logger::info("[Hotkey] Triggered smooth SetResourceMinLOD fade test sweep");
-                ShowToast("TiledTextures: Smooth MinLOD fade sweep");
+                ShowToast("HardwareTextureStreaming: Smooth MinLOD fade sweep");
             }
 
             if (checkRisingEdge(g_config.reloadConfigHotkey, g_prevReloadKeyDown)) {
                 std::string status;
                 if (!ReloadConfigFromIni(&status)) {
                     logger::warn("[Hotkey] INI reload warning: {}", status);
-                    ShowToast("TiledTextures: INI reload failed (check log)");
+                    ShowToast("HardwareTextureStreaming: INI reload failed (check log)");
                 } else {
                     logger::info("[Hotkey] {}", status);
                     ShowToast(status);
@@ -856,7 +856,7 @@ namespace stt::skse
         ApplyRuntimeConfigLive(reloaded);
         if (statusOut) {
             *statusOut = std::format(
-                "TiledTextures: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={}, VramReserve={} MiB)",
+                "HardwareTextureStreaming: INI reloaded (LodBias={:.2f}, MinRes={}, MaxRes={}, VramReserve={} MiB)",
                 reloaded.lodBias,
                 reloaded.minResidentDimension,
                 reloaded.maxResidentDimension,

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(
-    SkyrimTiledTextures
+    HardwareTextureStreaming
     VERSION 0.1.0
     LANGUAGES C CXX
 )
@@ -23,7 +23,7 @@ find_package(directxmath CONFIG REQUIRED)
 # ---------------------------------------------------------------------------
 # Pure + D3D11.2 core library (no Skyrim dependency; fully unit & GPU tested)
 # ---------------------------------------------------------------------------
-add_library(SkyrimTiledTexturesCore STATIC
+add_library(HardwareTextureStreamingCore STATIC
     src/core/BsaIndex.h
     src/core/BsaIndex.cpp
     src/core/Config.h
@@ -43,13 +43,13 @@ add_library(SkyrimTiledTexturesCore STATIC
     src/core/TiledTextureManager.cpp
 )
 
-target_include_directories(SkyrimTiledTexturesCore
+target_include_directories(HardwareTextureStreamingCore
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${STT_SIMPLEINI_INCLUDE_DIR}"
 )
 
-target_compile_definitions(SkyrimTiledTexturesCore
+target_compile_definitions(HardwareTextureStreamingCore
     PUBLIC
         UNICODE
         _UNICODE
@@ -57,7 +57,7 @@ target_compile_definitions(SkyrimTiledTexturesCore
         NOMINMAX
 )
 
-target_link_libraries(SkyrimTiledTexturesCore
+target_link_libraries(HardwareTextureStreamingCore
     PUBLIC
         spdlog::spdlog
         Microsoft::DirectXMath
@@ -67,7 +67,7 @@ target_link_libraries(SkyrimTiledTexturesCore
 )
 
 if(MSVC)
-    target_compile_options(SkyrimTiledTexturesCore PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8)
+    target_compile_options(HardwareTextureStreamingCore PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ if(STT_BUILD_PLUGIN)
         @ONLY
     )
 
-    add_library(SkyrimTiledTextures SHARED
+    add_library(HardwareTextureStreaming SHARED
         src/skse/BSResourceHooks.h
         src/skse/BSResourceHooks.cpp
         src/skse/D3D11Hooks.h
@@ -111,18 +111,18 @@ if(STT_BUILD_PLUGIN)
         "${CMAKE_CURRENT_BINARY_DIR}/cmake/Plugin.h"
     )
 
-    target_precompile_headers(SkyrimTiledTextures PRIVATE include/PCH.h)
+    target_precompile_headers(HardwareTextureStreaming PRIVATE include/PCH.h)
 
-    target_include_directories(SkyrimTiledTextures
+    target_include_directories(HardwareTextureStreaming
         PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
             "${CMAKE_CURRENT_BINARY_DIR}/cmake"
     )
 
-    target_link_libraries(SkyrimTiledTextures
+    target_link_libraries(HardwareTextureStreaming
         PRIVATE
-            SkyrimTiledTexturesCore
+            HardwareTextureStreamingCore
             CommonLibSSE::CommonLibSSE
             STTDetours
             spdlog::spdlog
@@ -131,26 +131,26 @@ if(STT_BUILD_PLUGIN)
     )
 
     if(MSVC)
-        target_compile_options(SkyrimTiledTextures PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /arch:AVX)
-        target_link_options(SkyrimTiledTextures PRIVATE
+        target_compile_options(HardwareTextureStreaming PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /arch:AVX)
+        target_link_options(HardwareTextureStreaming PRIVATE
             "$<$<CONFIG:DEBUG>:/INCREMENTAL;/OPT:NOREF;/OPT:NOICF>"
             "$<$<CONFIG:RELEASE>:/LTCG;/INCREMENTAL:NO;/OPT:REF;/OPT:ICF;/DEBUG:FULL>")
     endif()
 
-    set_target_properties(SkyrimTiledTextures PROPERTIES
+    set_target_properties(HardwareTextureStreaming PROPERTIES
         INTERPROCEDURAL_OPTIMIZATION ON
         INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF
     )
 
-    add_custom_command(TARGET SkyrimTiledTextures POST_BUILD
+    add_custom_command(TARGET HardwareTextureStreaming POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:SkyrimTiledTextures>"
-            "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins/$<TARGET_FILE_NAME:SkyrimTiledTextures>"
+            "$<TARGET_FILE:HardwareTextureStreaming>"
+            "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins/$<TARGET_FILE_NAME:HardwareTextureStreaming>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/SkyrimTiledTextures.ini"
-            "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins/SkyrimTiledTextures.ini"
-        COMMENT "Staging SkyrimTiledTextures SKSE plugin package"
+            "${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/HardwareTextureStreaming.ini"
+            "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins/HardwareTextureStreaming.ini"
+        COMMENT "Staging HardwareTextureStreaming SKSE plugin package"
     )
 endif()
 
@@ -161,7 +161,7 @@ if(STT_BUILD_TESTS)
     enable_testing()
     find_package(Catch2 3 CONFIG REQUIRED)
 
-    add_executable(SkyrimTiledTexturesTests
+    add_executable(HardwareTextureStreamingTests
         tests/DDSParserTests.cpp
         tests/LoadPathCacheTests.cpp
         tests/TexelDensityTests.cpp
@@ -170,16 +170,16 @@ if(STT_BUILD_TESTS)
         tests/D3D11TiledIntegrationTests.cpp
     )
 
-    target_link_libraries(SkyrimTiledTexturesTests
+    target_link_libraries(HardwareTextureStreamingTests
         PRIVATE
-            SkyrimTiledTexturesCore
+            HardwareTextureStreamingCore
             Catch2::Catch2WithMain
             d3dcompiler
     )
 
     if(MSVC)
-        target_compile_options(SkyrimTiledTexturesTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8)
+        target_compile_options(HardwareTextureStreamingTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8)
     endif()
 
-    add_test(NAME SkyrimTiledTexturesTests COMMAND SkyrimTiledTexturesTests)
+    add_test(NAME HardwareTextureStreamingTests COMMAND HardwareTextureStreamingTests)
 endif()

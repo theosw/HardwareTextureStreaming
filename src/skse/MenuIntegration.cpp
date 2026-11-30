@@ -250,12 +250,12 @@ namespace stt::skse
             if (smf::Button("Save to INI")) {
                 std::string err;
                 if (SaveCurrentConfigToIni(&err)) {
-                    g_statusBanner = "Saved settings to SkyrimTiledTextures.ini.";
+                    g_statusBanner = "Saved settings to HardwareTextureStreaming.ini.";
                 } else {
                     g_statusBanner = "Save failed: " + err;
                 }
             }
-            smf::TooltipOnHover("Write current settings to SkyrimTiledTextures.ini (preserves comments and custom exclusions).");
+            smf::TooltipOnHover("Write current settings to HardwareTextureStreaming.ini (preserves comments and custom exclusions).");
             smf::SameLine();
             if (smf::Button("Reload INI")) {
                 std::string status;
@@ -290,7 +290,7 @@ namespace stt::skse
                 smf::PushStyleColorText(kColRed);
                 smf::Text("D3D11.2 Tiled Resources: INACTIVE / UNSUPPORTED");
                 smf::PopStyleColor();
-                smf::TextWrapped("Check SkyrimTiledTextures.log for initialization details.");
+                smf::TextWrapped("Check HardwareTextureStreaming.log for initialization details.");
                 return;
             }
 
@@ -546,7 +546,7 @@ namespace stt::skse
             smf::SeparatorText("Live Diagnostic Tools");
             if (smf::Button("Log Crosshair Object Textures")) {
                 LogCrosshairDiagnosticLive();
-                g_statusBanner = "Wrote crosshair target textures & residency state to SkyrimTiledTextures.log.";
+                g_statusBanner = "Wrote crosshair target textures & residency state to HardwareTextureStreaming.log.";
             }
             smf::TooltipOnHover("Inspects the object under your crosshair and logs each texture's mip state, MinLOD, and SRV match.");
             smf::SameLine();
@@ -575,13 +575,13 @@ namespace stt::skse
             return;
         }
         if (!smf::IsInstalled()) {
-            logger::info("[Menu] SKSE Menu Framework not loaded; configure via SkyrimTiledTextures.ini / hotkeys");
+            logger::info("[Menu] SKSE Menu Framework not loaded; configure via HardwareTextureStreaming.ini / hotkeys");
             return;
         }
 
-        const bool ok1 = smf::AddSectionItem("Skyrim Tiled Textures/Overview", &RenderOverview);
-        const bool ok2 = smf::AddSectionItem("Skyrim Tiled Textures/Streaming & VRAM", &RenderStreamingSettings);
-        const bool ok3 = smf::AddSectionItem("Skyrim Tiled Textures/Diagnostics", &RenderDiagnostics);
+        const bool ok1 = smf::AddSectionItem("Hardware Texture Streaming/Overview", &RenderOverview);
+        const bool ok2 = smf::AddSectionItem("Hardware Texture Streaming/Streaming & VRAM", &RenderStreamingSettings);
+        const bool ok3 = smf::AddSectionItem("Hardware Texture Streaming/Diagnostics", &RenderDiagnostics);
         if (ok1 && ok2 && ok3) {
             g_registered = true;
             logger::info("[Menu] Registered SKSE Menu Framework UI (SMF v{:.1f})", smf::Version());
