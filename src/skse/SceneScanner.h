@@ -68,6 +68,7 @@ namespace stt::skse
         std::unordered_set<const RE::NiAVObject*> m_visitedThisPass;
         std::unordered_map<const void*, float> m_texelFactorCache; // BSGraphics::TriShape* -> localTexelFactor
         std::uint64_t m_completedPasses = 0;
+        std::uint32_t m_lastPassTotalNodes = 0;
         double m_lastStepMs = 0.0;
         bool m_diagLogPending = true;
         bool m_postResetBurst = true;

@@ -1612,8 +1612,8 @@ namespace stt
 
         // Scale eviction delay by pool pressure: keep textures warm 2x longer when >50% of pool budget
         // is free, 1x at 75%, and tighten smoothly to 0.6x only above 90% usage.
-        // Also floor effectiveEvictDelay at 1.5x the measured scene-pass duration so huge 55k-node
-        // cities (Solitude/Whiterun) never evict textures faster than a single scan pass completes.
+        // Also floor effectiveEvictDelay at 2.0x the measured scene-pass duration so huge 55k-node
+        // cities (Solitude/Whiterun) keep textures warm across at least two full scan passes.
         const auto poolStats = m_tilePool.GetStats();
         const double pressure = (poolStats.budgetTiles > 0)
             ? static_cast<double>(poolStats.liveTiles + poolStats.pendingFreeTiles) / static_cast<double>(poolStats.budgetTiles)
@@ -1630,7 +1630,7 @@ namespace stt
             const double t = (pressure - 0.75) / (0.90 - 0.75);
             delayScale = 1.0 - 0.4 * t;
         }
-        const double passFloorSec = std::clamp(m_lastPassDurationSec * 1.5, 0.0, 15.0);
+        const double passFloorSec = std::clamp(m_lastPassDurationSec * 2.0, 0.0, 20.0);
         const double effectiveEvictDelay = std::max(m_config.evictDelaySeconds * delayScale, passFloorSec);
 
         // Spread cold evictions across frames (<= 8 textures/frame) so EndSceneScanPass in dense cities

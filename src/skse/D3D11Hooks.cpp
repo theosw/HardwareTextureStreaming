@@ -94,7 +94,8 @@ namespace stt::skse
 
         // Automatically discovers dedicated loading-screen texture folders from all loaded TESLoadScreen
         // records (e.g. Echoes of Tamriel, TESL-LoadingScreens, Dear Diary, etc.) so loading screens
-        // always load at full resolution without hardcoding mod names.
+        // always load at full resolution without hardcoding mod names or over-excluding regular world
+        // armor/creature/clutter mods that only contribute 1-3 3D loading-screen entries.
         void HarvestLoadScreenExclusions()
         {
             auto* dataHandler = RE::TESDataHandler::GetSingleton();
@@ -108,8 +109,9 @@ namespace stt::skse
                 "magic", "markers", "plants", "props", "rocks", "scb", "sky", "terrain", "traps",
                 "trees", "water", "weapons", "worldobjects"
             };
+            constexpr std::uint32_t kDedicatedPackMinForms = 15u;
 
-            g_autoLoadScreenExclusions.clear();
+            std::unordered_map<std::string, std::uint32_t> folderCounts;
             for (auto* ls : dataHandler->GetFormArray<RE::TESLoadScreen>()) {
                 if (!ls || !ls->loadNIFData || !ls->loadNIFData->loadNIF) {
                     continue;
@@ -147,14 +149,23 @@ namespace stt::skse
                 if (isGeneric) {
                     continue;
                 }
-                std::string texSub = "textures\\";
-                texSub.append(topFolder);
-                texSub.push_back('\\');
-                if (std::find(g_autoLoadScreenExclusions.begin(), g_autoLoadScreenExclusions.end(), texSub) ==
-                    g_autoLoadScreenExclusions.end()) {
-                    g_autoLoadScreenExclusions.push_back(std::move(texSub));
-                }
+                ++folderCounts[std::string(topFolder)];
             }
+
+            g_autoLoadScreenExclusions.clear();
+            for (const auto& [folder, count] : folderCounts) {
+                const bool nameLooksLoadScreen =
+                    (folder.find("load") != std::string::npos) ||
+                    (folder.find("screen") != std::string::npos);
+                if (count < kDedicatedPackMinForms && !nameLooksLoadScreen) {
+                    continue;
+                }
+                std::string texSub = "textures\\";
+                texSub.append(folder);
+                texSub.push_back('\\');
+                g_autoLoadScreenExclusions.push_back(std::move(texSub));
+            }
+            std::sort(g_autoLoadScreenExclusions.begin(), g_autoLoadScreenExclusions.end());
 
             if (!g_autoLoadScreenExclusions.empty()) {
                 AppendAutoLoadScreenExclusions(g_config);

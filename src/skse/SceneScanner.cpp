@@ -138,6 +138,7 @@ namespace stt::skse
         m_stack.clear();
         m_visitedThisPass.clear();
         m_texelFactorCache.clear();
+        m_lastPassTotalNodes = 0;
         m_passNodes = 0;
         m_passGeoms = 0;
         m_passZeroBounds = 0;
@@ -777,9 +778,17 @@ namespace stt::skse
 
         // First pass after a load/cell transition gets a 4.0 ms/frame burst (mostly hidden behind
         // Skyrim's post-load FaderMenu fade-in) so nearby textures sharpen before the fade clears.
+        // In very dense cities (>25k..45k nodes like Solitude), scale scan budget slightly (up to 1.0 ms)
+        // so full pass turnaround stays ~2-3s instead of 6-7s while keeping CPU overhead <1 ms/frame.
+        double adaptiveBudgetMs = m_config.sceneScanBudgetMs;
+        if (m_lastPassTotalNodes >= 45000u) {
+            adaptiveBudgetMs = std::max(adaptiveBudgetMs, 1.0);
+        } else if (m_lastPassTotalNodes >= 25000u) {
+            adaptiveBudgetMs = std::max(adaptiveBudgetMs, 0.75);
+        }
         const double stepBudgetMs = m_postResetBurst
-            ? std::max(m_config.sceneScanBudgetMs, 4.0)
-            : m_config.sceneScanBudgetMs;
+            ? std::max(adaptiveBudgetMs, 4.0)
+            : adaptiveBudgetMs;
         const auto budgetNs = static_cast<std::int64_t>(stepBudgetMs * 1'000'000.0);
         std::uint32_t visited = 0;
 
@@ -824,6 +833,7 @@ namespace stt::skse
 
         if (m_stack.empty()) {
             m_postResetBurst = false;
+            m_lastPassTotalNodes = m_passNodes;
             ScanPassSummary summary{};
             manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr);
             ++m_completedPasses;
