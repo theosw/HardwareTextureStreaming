@@ -43,6 +43,7 @@ namespace stt::skse
         std::mutex g_loadScreenPinMutex;
         std::vector<LoadScreenTextureRef> g_loadScreenPinnedTextures;
         std::atomic<bool> g_loadScreenSnapshotRefreshPending{ false };
+        std::atomic<bool> g_dataLoaded{ false };
         bool g_loadScreenSinkRegistered = false;
         std::vector<std::string> g_autoLoadScreenExclusions;
         constexpr double kPostLoadSettleSec = 0.10;
@@ -53,6 +54,9 @@ namespace stt::skse
 
         bool IsLoadingOrMenuTransition()
         {
+            if (!g_dataLoaded.load(std::memory_order_acquire)) {
+                return true;
+            }
             auto* ui = RE::UI::GetSingleton();
             if (!ui) {
                 return true;
@@ -665,8 +669,16 @@ namespace stt::skse
         void hk_RendererBegin(RE::BSGraphics::Renderer* renderer, std::uint32_t windowID)
         {
             if (g_rendererEndHooked && !t_holdsRenderFrameLock) {
-                g_renderFrameMutex.lock();
-                t_holdsRenderFrameLock = true;
+                if (g_renderFrameMutex.try_lock_for(std::chrono::milliseconds(250))) {
+                    t_holdsRenderFrameLock = true;
+                } else {
+                    static std::atomic<std::uint32_t> s_beginTimeoutLogs{ 0 };
+                    if (s_beginTimeoutLogs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                        logger::warn("[D3D11Hooks] Renderer::Begin timed out acquiring frame lock; skipping streaming tick to avoid freeze");
+                    }
+                    g_origRendererBegin(renderer, windowID);
+                    return;
+                }
             }
 
             g_origRendererBegin(renderer, windowID);
@@ -931,6 +943,7 @@ namespace stt::skse
                 }
             }
         }
+        g_dataLoaded.store(true, std::memory_order_release);
         HarvestLoadScreenExclusions();
         if (!g_loadScreenSinkRegistered) {
             if (auto* ui = RE::UI::GetSingleton()) {
