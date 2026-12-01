@@ -84,11 +84,16 @@ ToggleHotkey = 0x7A
     REQUIRE(cfg.IsExcludedPath("textures/custom/hero/shield.dds"));
     REQUIRE_FALSE(cfg.IsExcludedPath("textures/architecture/khajiit_post.dds"));
 
-    // Default exclusions pin loading screens to full resolution.
+    // Default exclusions pin loading screens and character face/body overlays to full resolution.
     const stt::Config defaults{};
     REQUIRE(defaults.IsExcludedPath("textures/loadscreenart/dragon.dds"));
     REQUIRE(defaults.IsExcludedPath("textures/tesl-loadingscreens/dragonborn.dds"));
     REQUIRE(defaults.IsExcludedPath("textures/loading/card01.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/actors/character/character assets/tintmasks/femaleheadnord_warpaint_01.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/communityoverlays/face_tat_01.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/actors/character/slavetats/dragon_tat.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/koralina/makeup/eyeliner.dds"));
+    REQUIRE(defaults.IsExcludedPath("textures/mymod/tattoo/tribal_face.dds"));
 }
 
 TEST_CASE("ComputeAutoPoolBudgetMB scales and clamps sensibly", "[config]")

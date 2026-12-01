@@ -53,7 +53,12 @@ namespace stt
             "water\\",
             "decals\\",
             "actors\\character\\facegendata\\",
-            "actors\\character\\overlays\\",
+            "tintmasks\\",
+            "overlay",
+            "slavetats\\",
+            "tattoo",
+            "warpaint",
+            "makeup",
             "actors\\character\\eyes\\",
         };
 

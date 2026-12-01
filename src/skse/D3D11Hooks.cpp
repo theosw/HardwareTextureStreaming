@@ -82,7 +82,8 @@ namespace stt::skse
                    ui->IsMenuOpen(RE::BookMenu::MENU_NAME) ||
                    ui->IsMenuOpen(RE::LockpickingMenu::MENU_NAME) ||
                    ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) ||
-                   ui->IsMenuOpen(RE::StatsMenu::MENU_NAME);
+                   ui->IsMenuOpen(RE::StatsMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
         }
 
         void AppendAutoLoadScreenExclusions(Config& cfg)

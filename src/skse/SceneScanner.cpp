@@ -697,6 +697,24 @@ namespace stt::skse
             return;
         }
 
+        // RaceMenu attaches character tattoo/makeup overlays as meshes named "Face [Ovl0]",
+        // "Body [Ovl0]", "Hands [Ovl0]", "Feet [Ovl0]", etc. Auto-pin them to full resolution
+        // even if the overlay pack stores textures in a custom folder outside PathSubstrings.
+        if (!pinnedFullRes && !geom->name.empty()) {
+            const std::string_view gname(geom->name.c_str(), geom->name.size());
+            if (gname.size() >= 4u) {
+                for (std::size_t i = 0; i + 4u <= gname.size(); ++i) {
+                    if (gname[i] == '[' &&
+                        (gname[i + 1] == 'O' || gname[i + 1] == 'o') &&
+                        (gname[i + 2] == 'V' || gname[i + 2] == 'v') &&
+                        (gname[i + 3] == 'L' || gname[i + 3] == 'l')) {
+                        pinnedFullRes = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         ++m_passGeoms;
 
         DemandEstimate demand{};
