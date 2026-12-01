@@ -143,6 +143,7 @@ if(STT_BUILD_PLUGIN)
     )
 
     add_custom_command(TARGET HardwareTextureStreaming POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_BINARY_DIR}/stage"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/stage/SKSE/Plugins"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:HardwareTextureStreaming>"
