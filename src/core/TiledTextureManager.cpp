@@ -237,6 +237,7 @@ namespace stt
             {
                 std::scoped_lock lk(m_completedMutex);
                 m_completedReads.clear();
+                m_completedReadBytes.store(0, std::memory_order_release);
             }
 
             m_gpuFences.clear();
@@ -1339,10 +1340,12 @@ namespace stt
 
     void TiledTextureManager::ApplyCompletedReads(bool pinnedLiveOnly)
     {
+        constexpr std::uint64_t kMaxCompletedReadBytes = 64ull * 1024ull * 1024ull;
         std::deque<CompletedRead> ready;
         {
             std::scoped_lock lk(m_completedMutex);
             ready.swap(m_completedReads);
+            m_completedReadBytes.store(0, std::memory_order_release);
         }
         if (ready.empty()) {
             return;
@@ -1515,10 +1518,16 @@ namespace stt
         }
 
         if (!deferred.empty()) {
+            std::uint64_t deferredBytes = 0;
             std::scoped_lock cl(m_completedMutex);
             for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) {
+                deferredBytes += it->payloadBytes;
                 m_completedReads.push_front(std::move(*it));
             }
+            m_completedReadBytes.fetch_add(deferredBytes, std::memory_order_acq_rel);
+        }
+        if (m_completedReadBytes.load(std::memory_order_acquire) < kMaxCompletedReadBytes) {
+            m_workerCv.notify_all();
         }
     }
 
@@ -1696,7 +1705,15 @@ namespace stt
             delayScale = 1.0 - 0.4 * t;
         }
         const double passFloorSec = std::clamp(m_lastPassDurationSec * 2.0, 0.0, 20.0);
-        const double effectiveEvictDelay = std::max(m_config.evictDelaySeconds * delayScale, passFloorSec);
+        double effectiveEvictDelay = std::max(m_config.evictDelaySeconds * delayScale, passFloorSec);
+        // When VRAM-reserve mode is actively engaged and live free VRAM is still below the reserve,
+        // ramp evictions in quickly (~2s) instead of waiting 10-16s while WDDM demotes memory.
+        if (m_config.vramReserveMB > 0u && m_vramReserveEngaged.load(std::memory_order_relaxed) && m_lastVramSnapshot.valid) {
+            const std::uint64_t reserveBytes = static_cast<std::uint64_t>(m_config.vramReserveMB) * 1024ull * 1024ull;
+            if (m_lastVramSnapshot.freeBytes < reserveBytes || m_lastVramSnapshot.demotedBytes > 0u) {
+                effectiveEvictDelay = std::min(effectiveEvictDelay, 2.0);
+            }
+        }
 
         // Spread cold evictions across frames (<= 8 textures/frame) so EndSceneScanPass in dense cities
         // never triggers a single-frame burst of 100+ UpdateTileMappings calls.
@@ -2303,6 +2320,7 @@ namespace stt
 
     void TiledTextureManager::WorkerLoop()
     {
+        constexpr std::uint64_t kMaxCompletedReadBytes = 64ull * 1024ull * 1024ull;
         while (!m_shutdown.load(std::memory_order_acquire)) {
             ReadRequest req{};
             {
@@ -2314,17 +2332,51 @@ namespace stt
                     if (m_readQueue.empty()) {
                         return false;
                     }
-                    if (!m_ioPaused.load(std::memory_order_acquire)) {
+                    const auto& next = m_readQueue.back();
+                    if (next.urgentPinned && m_allowPinnedPromotionsOnly.load(std::memory_order_acquire)) {
                         return true;
                     }
-                    return m_allowPinnedPromotionsOnly.load(std::memory_order_acquire) &&
-                           m_readQueue.back().urgentPinned;
+                    if (m_ioPaused.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    // Cap completed payload RAM at 64 MiB so fast camera turns cannot accumulate
+                    // unbounded un-uploaded DDS buffers; always allow tiny header verifications through.
+                    if (!next.verifyHeaderOnly && !next.urgentPinned &&
+                        m_completedReadBytes.load(std::memory_order_acquire) >= kMaxCompletedReadBytes) {
+                        return false;
+                    }
+                    return true;
                 });
                 if (m_shutdown.load(std::memory_order_acquire)) {
                     break;
                 }
                 req = std::move(m_readQueue.back());
                 m_readQueue.pop_back();
+            }
+
+            // Stale-read cancellation: check live entry state BEFORE hitting disk/BSA so textures
+            // the player already walked past or unloaded waste zero I/O bandwidth.
+            if (!req.verifyHeaderOnly) {
+                bool stillNeeded = false;
+                {
+                    std::scoped_lock lk(m_entriesMutex);
+                    if (const auto it = m_entries.find(req.entryId); it != m_entries.end()) {
+                        auto& e = *it->second;
+                        const bool alive = !e.releasedByOwner &&
+                                           !e.destroyed.load(std::memory_order_acquire) &&
+                                           e.initializedOnGpu &&
+                                           e.pathGeneration == req.pathGeneration;
+                        if (alive && e.targetMip < e.mappedTopMip && req.lastMip + 1u == e.mappedTopMip) {
+                            stillNeeded = true;
+                        } else if (e.pathGeneration == req.pathGeneration) {
+                            e.readInFlight = false;
+                        }
+                    }
+                }
+                if (!stillNeeded) {
+                    m_cancelledStaleReads.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
             }
 
             CompletedRead result{};
@@ -2357,10 +2409,14 @@ namespace stt
                     req.lastMip,
                     result.payloads,
                     &result.error);
+                for (const auto& p : result.payloads) {
+                    result.payloadBytes += p.bytes.size();
+                }
             }
 
             {
                 std::scoped_lock lk(m_completedMutex);
+                m_completedReadBytes.fetch_add(result.payloadBytes, std::memory_order_acq_rel);
                 m_completedReads.push_back(std::move(result));
             }
         }
@@ -2519,14 +2575,21 @@ namespace stt
             }
             {
                 std::scoped_lock cl(m_completedMutex);
+                std::uint64_t removedBytes = 0;
                 auto it = m_completedReads.begin();
                 while (it != m_completedReads.end()) {
                     if (!it->headerVerifyOnly) {
                         cancelledIds.push_back(it->entryId);
+                        removedBytes += it->payloadBytes;
                         it = m_completedReads.erase(it);
                     } else {
                         ++it;
                     }
+                }
+                if (removedBytes > 0) {
+                    const std::uint64_t cur = m_completedReadBytes.load(std::memory_order_acquire);
+                    m_completedReadBytes.store(cur > removedBytes ? (cur - removedBytes) : 0u, std::memory_order_release);
+                    m_workerCv.notify_all();
                 }
             }
             {
@@ -2642,6 +2705,8 @@ namespace stt
         t.totalSkipped = m_totalSkipped.load(std::memory_order_relaxed);
         t.totalLoadCaptured = m_totalLoadCaptured.load(std::memory_order_relaxed);
         t.totalCompactedTiles = m_totalCompactedTiles.load(std::memory_order_relaxed);
+        t.totalCancelledStaleReads = m_cancelledStaleReads.load(std::memory_order_relaxed);
+        t.completedReadQueueBytes = m_completedReadBytes.load(std::memory_order_relaxed);
         t.pool = m_tilePool.GetStats();
 
         {

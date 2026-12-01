@@ -91,12 +91,50 @@ namespace stt::skse
             return false;
         }
 
+        // Re-verify the 128/148-byte DDS header right at offset 0 before reading mip bytes so
+        // a misbound path or archive collision can never upload mismatched pixels into a live texture.
+        std::array<std::uint8_t, kDDSHeaderMaxBytes> hdrBuf{};
+        if (!ReadExact(stream, hdrBuf.data(), 128)) {
+            if (errorOut) *errorOut = "Short read on DDS header during ReadMips: " + pathStr;
+            return false;
+        }
+        std::uint32_t fourCC = 0;
+        std::memcpy(&fourCC, hdrBuf.data() + 84, sizeof(fourCC));
+        constexpr std::uint32_t kDX10 =
+            static_cast<std::uint32_t>('D') |
+            (static_cast<std::uint32_t>('X') << 8) |
+            (static_cast<std::uint32_t>('1') << 16) |
+            (static_cast<std::uint32_t>('0') << 24);
+        std::size_t hdrLen = 128;
+        if (fourCC == kDX10) {
+            if (!ReadExact(stream, hdrBuf.data() + 128, 20)) {
+                if (errorOut) *errorOut = "Short read on DX10 header during ReadMips: " + pathStr;
+                return false;
+            }
+            hdrLen = 148;
+        }
+        std::string hdrErr;
+        const auto liveHdr = ParseDDSHeader(std::span<const std::uint8_t>(hdrBuf.data(), hdrLen), &hdrErr);
+        if (!liveHdr ||
+            liveHdr->width != header.width ||
+            liveHdr->height != header.height ||
+            liveHdr->mipCount != header.mipCount ||
+            liveHdr->format != header.format ||
+            liveHdr->mips.size() != header.mips.size() ||
+            liveHdr->mips[firstMip].byteOffset != header.mips[firstMip].byteOffset) {
+            if (errorOut) {
+                *errorOut = "DDS header mismatch during ReadMips for " + pathStr +
+                    (hdrErr.empty() ? "" : (": " + hdrErr));
+            }
+            return false;
+        }
+
         const std::uint64_t targetOffset = header.mips[firstMip].byteOffset;
         if (targetOffset > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
             if (errorOut) *errorOut = "DDS mip offset exceeds 32-bit BSResource seek limit";
             return false;
         }
-        if (targetOffset > 0) {
+        if (targetOffset != hdrLen) {
             stream.seek(static_cast<std::int32_t>(targetOffset));
             if (stream.tell() != static_cast<std::uint32_t>(targetOffset)) {
                 if (errorOut) *errorOut = "BSResource seek did not reach expected mip offset";

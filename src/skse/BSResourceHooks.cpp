@@ -33,8 +33,45 @@ namespace stt::skse
         std::atomic<std::uint32_t> g_loggedBsaMissSamples{ 0 };
         std::atomic<std::uint32_t> g_loggedBsaLayoutDiag{ 0 };
         std::atomic<std::uint32_t> g_loggedAsyncSamples{ 0 };
+        std::atomic<std::uint32_t> g_loggedStreamOpenSamples{ 0 };
         std::atomic<std::uint64_t> g_unnamedDdsStreamCount{ 0 };
         std::atomic<std::uint64_t> g_asyncDdsCreateCount{ 0 };
+
+        // Direct Stream* -> normalized DDS path table populated by GlobalLocations/GlobalPaths::DoCreateStream.
+        // Captures exact filenames for loose files AND embedNames=false BSAs without disk BSA indexing.
+        std::shared_mutex g_openedStreamMutex;
+        std::unordered_map<const void*, std::string> g_openedStreamPaths;
+
+        void RecordOpenedDdsStream(const RE::BSResource::Stream* stream, const char* rawPath)
+        {
+            if (!stream || !rawPath) {
+                return;
+            }
+            std::string norm = NormalizeTexturePath(rawPath);
+            if (norm.empty()) {
+                return;
+            }
+            std::unique_lock lk(g_openedStreamMutex);
+            if (g_openedStreamPaths.size() >= 4096u) {
+                g_openedStreamPaths.clear();
+            }
+            g_openedStreamPaths[stream] = std::move(norm);
+        }
+
+        std::string TakeOpenedDdsStreamPath(const RE::BSResource::Stream* stream)
+        {
+            if (!stream) {
+                return {};
+            }
+            std::unique_lock lk(g_openedStreamMutex);
+            const auto it = g_openedStreamPaths.find(stream);
+            if (it == g_openedStreamPaths.end()) {
+                return {};
+            }
+            std::string path = std::move(it->second);
+            g_openedStreamPaths.erase(it);
+            return path;
+        }
 
         struct CachedBsaEntry
         {
@@ -51,6 +88,13 @@ namespace stt::skse
             std::uint64_t,
             std::uint64_t&);
 
+        using DoCreateStreamFn = RE::BSResource::ErrorCode (*)(
+            RE::BSResource::Location*,
+            const char*,
+            RE::BSTSmartPointer<RE::BSResource::Stream>&,
+            RE::BSResource::Location*&,
+            bool);
+
         using DoCreateAsyncStreamFn = RE::BSResource::ErrorCode (*)(
             RE::BSResource::Location*,
             const char*,
@@ -61,6 +105,8 @@ namespace stt::skse
         DoReadFn g_origLooseDoRead = nullptr;
         DoReadFn g_origArchiveDoRead = nullptr;
         DoReadFn g_origCompressedArchiveDoRead = nullptr;
+        DoCreateStreamFn g_origGlobalDoCreateStream = nullptr;
+        DoCreateStreamFn g_origGlobalPathsDoCreateStream = nullptr;
         DoCreateAsyncStreamFn g_origGlobalDoCreateAsyncStream = nullptr;
         DoCreateAsyncStreamFn g_origLooseLocDoCreateAsyncStream = nullptr;
 
@@ -530,6 +576,17 @@ namespace stt::skse
                 buffer,
                 static_cast<std::size_t>(bytesRead),
                 [self, sourceKind, isArchiveStream, &sampleCounter]() -> std::string {
+                    // Fast path: exact asset path captured directly at DoCreateStream (loose + BSA).
+                    if (std::string opened = TakeOpenedDdsStreamPath(self); !opened.empty()) {
+                        if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
+                            const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
+                            if (idx < 4u) {
+                                logger::info("[BSResourceHooks] Captured {} DDS (via DoCreateStream): '{}'", sourceKind, opened);
+                            }
+                        }
+                        return opened;
+                    }
+
                     RE::BSFixedString name;
                     if (self->DoGetName(name) && !name.empty()) {
                         std::string s(name.c_str(), name.size());
@@ -542,8 +599,7 @@ namespace stt::skse
                         return s;
                     }
 
-                    // Fallback for embedNames=false BSAs (vanilla Skyrim - Textures*.bsa and ~98% of mod BSAs)
-                    // where ArchiveStream::DoGetName returns empty.
+                    // Fallback for embedNames=false BSAs opened outside GlobalLocations/GlobalPaths.
                     if (isArchiveStream) {
                         std::string resolved = ResolvePathFromArchiveStream(self, sourceKind);
                         if (!resolved.empty()) {
@@ -652,6 +708,40 @@ namespace stt::skse
                 [&normPath]() { return normPath; });
         }
 
+        RE::BSResource::ErrorCode hk_GlobalDoCreateStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origGlobalDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone && a_stream && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
+                RecordOpenedDdsStream(a_stream.get(), a_path);
+                if (g_loggedStreamOpenSamples.load(std::memory_order_relaxed) < 4u) {
+                    const auto idx = g_loggedStreamOpenSamples.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < 4u) {
+                        logger::info("[BSResourceHooks] Opened DDS stream (GlobalLocations): '{}'", a_path);
+                    }
+                }
+            }
+            return err;
+        }
+
+        RE::BSResource::ErrorCode hk_GlobalPathsDoCreateStream(
+            RE::BSResource::Location* self,
+            const char* a_path,
+            RE::BSTSmartPointer<RE::BSResource::Stream>& a_stream,
+            RE::BSResource::Location*& a_location,
+            bool a_readOnly)
+        {
+            const auto err = g_origGlobalPathsDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone && a_stream && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
+                RecordOpenedDdsStream(a_stream.get(), a_path);
+            }
+            return err;
+        }
+
         RE::BSResource::ErrorCode hk_GlobalDoCreateAsyncStream(
             RE::BSResource::Location* self,
             const char* a_path,
@@ -712,6 +802,7 @@ namespace stt::skse
             return;
         }
 
+        constexpr std::size_t kDoCreateStreamVFuncIndex = 0x03;
         constexpr std::size_t kDoCreateAsyncStreamVFuncIndex = 0x04;
         constexpr std::size_t kDoReadVFuncIndex = 0x06;
 
@@ -738,8 +829,15 @@ namespace stt::skse
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalLocations::VTABLE[0] };
+            g_origGlobalDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
+                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalDoCreateStream));
             g_origGlobalDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
                 vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream));
+        }
+        {
+            REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalPaths::VTABLE[0] };
+            g_origGlobalPathsDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
+                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalPathsDoCreateStream));
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LooseFileLocation::VTABLE[0] };
@@ -749,7 +847,7 @@ namespace stt::skse
 
         g_hooksInstalled = true;
         logger::info(
-            "[BSResourceHooks] Hooked LooseFileStream[{}]/ArchiveStream/CompressedArchiveStream::DoRead (with lazy BsaOffsetIndex) + DoCreateAsyncStream",
+            "[BSResourceHooks] Hooked GlobalLocations/GlobalPaths::DoCreateStream + DoRead[{}] (with BsaOffsetIndex fallback) + DoCreateAsyncStream",
             REL::Module::IsAE() ? 1 : 0);
     }
 

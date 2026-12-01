@@ -29,6 +29,7 @@ namespace stt::skse
         // deadlock inside NVIDIA's nvwgf2umx D3D11 driver.
         std::recursive_timed_mutex g_renderFrameMutex;
         thread_local bool t_holdsRenderFrameLock = false;
+        std::atomic<std::uint32_t> g_frameLockWaiters{ 0 };
         std::atomic<std::uint64_t> g_createFrameLockTimeouts{ 0 };
 
         std::uint32_t g_mainThreadId = 0;
@@ -335,6 +336,12 @@ namespace stt::skse
                 : std::chrono::milliseconds(25);
         }
 
+        struct ScopedFrameLockWaiter
+        {
+            ScopedFrameLockWaiter() noexcept { g_frameLockWaiters.fetch_add(1, std::memory_order_acq_rel); }
+            ~ScopedFrameLockWaiter() noexcept { g_frameLockWaiters.fetch_sub(1, std::memory_order_acq_rel); }
+        };
+
         // Acquires g_renderFrameMutex ONLY around the raw driver CreateTexture2D(MISC_TILED) call
         // (not across TryCreateTiledTexture's multi-MB initialData memcpy), keeping lock hold time ~10 us.
         HRESULT STDMETHODCALLTYPE LockedCreateTiledTexture2D(
@@ -347,6 +354,7 @@ namespace stt::skse
             if (!origFn) {
                 return E_FAIL;
             }
+            ScopedFrameLockWaiter waiter;
             std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
             if (!frameLock.try_lock_for(RenderFrameLockTimeoutForCurrentThread())) {
                 g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
@@ -362,6 +370,7 @@ namespace stt::skse
             if (!commitFn) {
                 return false;
             }
+            ScopedFrameLockWaiter waiter;
             std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
             if (!frameLock.try_lock_for(RenderFrameLockTimeoutForCurrentThread())) {
                 g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
@@ -792,6 +801,12 @@ namespace stt::skse
             if (t_holdsRenderFrameLock) {
                 t_holdsRenderFrameLock = false;
                 g_renderFrameMutex.unlock();
+                // Prevent lock barging: if a background texture loader is waiting for the ~10 us
+                // CreateTexture2D / PendingInit commit window, yield the quantum so it slips in
+                // cleanly before the next Renderer::Begin re-acquires g_renderFrameMutex.
+                if (g_frameLockWaiters.load(std::memory_order_acquire) > 0u) {
+                    ::SwitchToThread();
+                }
             }
         }
 

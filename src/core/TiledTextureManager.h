@@ -104,6 +104,8 @@ namespace stt
         std::uint64_t totalSkipped = 0;
         std::uint64_t totalLoadCaptured = 0;
         std::uint64_t totalCompactedTiles = 0;
+        std::uint64_t totalCancelledStaleReads = 0;
+        std::uint64_t completedReadQueueBytes = 0;
 
         VramSnapshot vram{};
         TilePoolStats pool{};
@@ -291,6 +293,7 @@ namespace stt
             std::uint32_t firstMip = 0;
             std::uint32_t lastMip = 0;
             std::uint32_t requeueCount = 0;
+            std::uint64_t payloadBytes = 0;
             DDSHeaderInfo verifiedHeader{};
             std::vector<ReadMipPayload> payloads;
             std::string error;
@@ -475,6 +478,8 @@ namespace stt
         std::atomic<std::uint64_t> m_totalSkipped{ 0 };
         std::atomic<std::uint64_t> m_totalLoadCaptured{ 0 };
         std::atomic<std::uint64_t> m_totalCompactedTiles{ 0 };
+        std::atomic<std::uint64_t> m_cancelledStaleReads{ 0 };
+        std::atomic<std::uint64_t> m_completedReadBytes{ 0 };
         std::uint32_t m_readFailureLogCount = 0;
         std::uint32_t m_lateBoundLogCount = 0;
         std::uint32_t m_verifyFailureLogCount = 0;
