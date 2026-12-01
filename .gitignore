@@ -6,3 +6,4 @@ dist/
 *.user
 *.suo
 *.log
+.nexus.json
