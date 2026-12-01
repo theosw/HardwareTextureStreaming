@@ -99,6 +99,7 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_s
     g_iniPath = GetIniPath();
     g_startupConfig = stt::LoadConfigFromFile(g_iniPath, &iniWarning);
 
+    SKSE::Init(a_skse, SKSE::InitInfo{ .log = false });
     InitializeLogging(g_startupConfig.logLevel);
     logger::info("{} {} starting (Skyrim {})", Plugin::NAME, Plugin::VERSION_STRING, a_skse->RuntimeVersion().string());
     if (!iniWarning.empty()) {
@@ -107,7 +108,6 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_s
         logger::info("[Config] Loaded {}", g_iniPath.string());
     }
 
-    SKSE::Init(a_skse);
     if (auto* messaging = SKSE::GetMessagingInterface()) {
         messaging->RegisterListener(OnSKSEMessage);
     }

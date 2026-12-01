@@ -39,6 +39,9 @@ namespace stt::skse
         std::atomic<bool> g_pin3DPreviewsFullRes{ true };
         std::atomic<bool> g_scannerResetRequested{ false };
         std::mutex g_configMutex;
+        std::mutex g_loadScreenPinMutex;
+        std::vector<LoadScreenTextureRef> g_loadScreenPinnedTextures;
+        bool g_loadScreenSinkRegistered = false;
         std::vector<std::string> g_autoLoadScreenExclusions;
         constexpr double kPostLoadSettleSec = 0.10;
         double g_postLoadSettleRemainingSec = kPostLoadSettleSec;
@@ -168,9 +171,14 @@ namespace stt::skse
             std::sort(g_autoLoadScreenExclusions.begin(), g_autoLoadScreenExclusions.end());
 
             if (!g_autoLoadScreenExclusions.empty()) {
-                AppendAutoLoadScreenExclusions(g_config);
+                Config cfgCopy{};
+                {
+                    std::scoped_lock lk(g_configMutex);
+                    AppendAutoLoadScreenExclusions(g_config);
+                    cfgCopy = g_config;
+                }
                 if (g_manager.IsSupported()) {
-                    g_manager.ApplyRuntimeConfig(g_config);
+                    g_manager.ApplyRuntimeConfig(cfgCopy);
                 }
                 std::string joined;
                 for (std::size_t i = 0; i < g_autoLoadScreenExclusions.size(); ++i) {
@@ -247,6 +255,85 @@ namespace stt::skse
             return true;
         }
 
+        void RefreshLoadScreenSnapshotOnMainThread()
+        {
+            if (!g_pin3DPreviewsFullRes.load(std::memory_order_relaxed)) {
+                std::scoped_lock lk(g_loadScreenPinMutex);
+                g_loadScreenPinnedTextures.clear();
+                return;
+            }
+            std::vector<LoadScreenTextureRef> captured;
+            SceneScanner::CaptureLoadScreenTextures(captured);
+            std::scoped_lock lk(g_loadScreenPinMutex);
+            g_loadScreenPinnedTextures = std::move(captured);
+        }
+
+        void ClearLoadScreenSnapshot()
+        {
+            std::scoped_lock lk(g_loadScreenPinMutex);
+            g_loadScreenPinnedTextures.clear();
+        }
+
+        // Thread-safe on the loading render thread: reads only opaque ID3D11Texture2D* lookup keys
+        // snapshotted on the main thread (never touches RE::UI, MistMenu, or NiAVObject off-thread).
+        bool SubmitLoadScreenSnapshotPins()
+        {
+            if (!g_pin3DPreviewsFullRes.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            std::vector<LoadScreenTextureRef> local;
+            {
+                std::scoped_lock lk(g_loadScreenPinMutex);
+                local = g_loadScreenPinnedTextures;
+            }
+            if (local.empty()) {
+                return false;
+            }
+            for (const auto& item : local) {
+                if (!item.texture) {
+                    continue;
+                }
+                if (!item.ddsPath.empty()) {
+                    g_manager.BindTexturePath(item.texture, item.ddsPath);
+                }
+                g_manager.RecordDemand(item.texture, 16384.0f, 1e7f, /*pinnedFullRes=*/true);
+            }
+            return true;
+        }
+
+        class LoadScreenMenuEventSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+        {
+        public:
+            RE::BSEventNotifyControl ProcessEvent(
+                const RE::MenuOpenCloseEvent* event,
+                RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+            {
+                if (!event) {
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+                if (event->menuName == RE::LoadingMenu::MENU_NAME || event->menuName == RE::MistMenu::MENU_NAME) {
+                    if (event->opening) {
+                        RefreshLoadScreenSnapshotOnMainThread();
+                    } else if (event->menuName == RE::LoadingMenu::MENU_NAME) {
+                        ClearLoadScreenSnapshot();
+                    }
+                }
+                return RE::BSEventNotifyControl::kContinue;
+            }
+        };
+
+        LoadScreenMenuEventSink g_loadScreenMenuSink;
+
+        std::chrono::milliseconds RenderFrameLockTimeoutForCurrentThread() noexcept
+        {
+            const std::uint32_t curTid = ::GetCurrentThreadId();
+            // Async BSResource loader threads can wait across a heavy 5120x1440 ENB frame (up to 200ms)
+            // instead of falling back permanently to non-tiled full-res textures; keep main thread crisp at 25ms.
+            return (g_mainThreadId != 0 && curTid != g_mainThreadId)
+                ? std::chrono::milliseconds(200)
+                : std::chrono::milliseconds(25);
+        }
+
         // Acquires g_renderFrameMutex ONLY around the raw driver CreateTexture2D(MISC_TILED) call
         // (not across TryCreateTiledTexture's multi-MB initialData memcpy), keeping lock hold time ~10 us.
         HRESULT STDMETHODCALLTYPE LockedCreateTiledTexture2D(
@@ -260,11 +347,26 @@ namespace stt::skse
                 return E_FAIL;
             }
             std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
-            if (!frameLock.try_lock_for(std::chrono::milliseconds(25))) {
+            if (!frameLock.try_lock_for(RenderFrameLockTimeoutForCurrentThread())) {
                 g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
                 return E_PENDING;
             }
             return origFn(device, desc, initialData, ppTexture2D);
+        }
+
+        // Acquires g_renderFrameMutex strictly around committing a deferred PendingInit packet so a
+        // loader can never return an uninitialized Tier-1 tiled texture mid-frame after Renderer::Begin.
+        bool FrameCommitWithRenderLock(bool (*commitFn)(void*), void* ctx)
+        {
+            if (!commitFn) {
+                return false;
+            }
+            std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
+            if (!frameLock.try_lock_for(RenderFrameLockTimeoutForCurrentThread())) {
+                g_createFrameLockTimeouts.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            return commitFn(ctx);
         }
 
         HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(
@@ -312,7 +414,8 @@ namespace stt::skse
                         ppTexture2D,
                         knownPath,
                         knownHeader,
-                        forcePreviewFullRes)) {
+                        forcePreviewFullRes,
+                        &FrameCommitWithRenderLock)) {
                     return S_OK;
                 }
             }
@@ -325,8 +428,9 @@ namespace stt::skse
             if (g_deviceAttached || !device || !context) {
                 return;
             }
-            if (!g_rendererBeginHooked) {
-                logger::error("[D3D11Hooks] BSGraphics::Renderer::Begin hook inactive; refusing to enable deferred tiled creations");
+            if (!g_rendererBeginHooked || !g_rendererEndHooked) {
+                logger::error("[D3D11Hooks] BSGraphics::Renderer::Begin/End hooks incomplete (begin={}, end={}); refusing to enable deferred tiled creations",
+                    g_rendererBeginHooked, g_rendererEndHooked);
                 g_acceptTiledCreations.store(false, std::memory_order_release);
                 g_deviceAttached = true;
                 return;
@@ -606,7 +710,7 @@ namespace stt::skse
                 g_manager.SetSnapFades(false);
                 const bool hasLoadScreenModel =
                     !g_config.compatibilityProbeOnly && focusSettled &&
-                    g_scanner.ScanLoadScreenModel(g_manager);
+                    SubmitLoadScreenSnapshotPins();
                 g_manager.SetAllowPinnedPromotionsOnly(hasLoadScreenModel);
                 g_postLoadSettleRemainingSec = kPostLoadSettleSec;
                 g_scannerResetRequested.store(true, std::memory_order_release);
@@ -619,6 +723,9 @@ namespace stt::skse
 
                 const bool inTransition = IsLoadingOrMenuTransition();
                 const bool faderOpen = !inTransition && IsFaderMenuOpen();
+                if (!inTransition) {
+                    ClearLoadScreenSnapshot();
+                }
 
                 // H4: Decline new tiled creations during unfocused gameplay or brief Alt-Tab settle;
                 // during LoadingMenu/MainMenu transitions, allow tiled creation once focusSettled.
@@ -632,9 +739,11 @@ namespace stt::skse
                     g_manager.SetIoPaused(true);
                     g_manager.SetLoadBurstMode(false);
                     g_manager.SetSnapFades(false);
-                    const bool hasLoadScreenModel =
-                        !g_config.compatibilityProbeOnly && inTransition && focusSettled &&
-                        g_scanner.ScanLoadScreenModel(g_manager);
+                    bool hasLoadScreenModel = false;
+                    if (!g_config.compatibilityProbeOnly && inTransition && focusSettled) {
+                        RefreshLoadScreenSnapshotOnMainThread();
+                        hasLoadScreenModel = SubmitLoadScreenSnapshotPins();
+                    }
                     g_manager.SetAllowPinnedPromotionsOnly(hasLoadScreenModel);
                     if (inTransition) {
                         g_postLoadSettleRemainingSec = kPostLoadSettleSec;
@@ -790,6 +899,12 @@ namespace stt::skse
             }
         }
         HarvestLoadScreenExclusions();
+        if (!g_loadScreenSinkRegistered) {
+            if (auto* ui = RE::UI::GetSingleton()) {
+                ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_loadScreenMenuSink);
+                g_loadScreenSinkRegistered = true;
+            }
+        }
     }
 
     void OnGameStateReset()

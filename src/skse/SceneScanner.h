@@ -11,6 +11,14 @@
 
 namespace stt::skse
 {
+    // Main-thread snapshot of a live 3D loadscreen texture (opaque lookup key + path) so the
+    // loading render thread can pin it without ever touching Skyrim's UI/menu objects off-thread.
+    struct LoadScreenTextureRef
+    {
+        ID3D11Texture2D* texture = nullptr;
+        std::string ddsPath;
+    };
+
     // Time-sliced Skyrim scene graph walker that computes Unreal-style per-mesh UV texel density
     // and feeds screen-space pixel demand + DDS path bindings into TiledTextureManager.
     class SceneScanner
@@ -21,9 +29,9 @@ namespace stt::skse
         // Performs up to config.sceneScanBudgetMs milliseconds of scene-graph scanning.
         void Step(TiledTextureManager& manager);
 
-        // Walks RE::MistMenu::loadScreenModel during LoadingMenu and pins its textures to full-res
-        // on the active render thread. Returns true if any loadscreen model textures were submitted.
-        bool ScanLoadScreenModel(TiledTextureManager& manager);
+        // Main-thread ONLY: walks RE::MistMenu::loadScreenModel and logoShaderProperty while
+        // LoadingMenu/MistMenu is open and snapshots live texture keys for pinned promotion.
+        static void CaptureLoadScreenTextures(std::vector<LoadScreenTextureRef>& outTextures);
 
         // Resets in-progress traversal (e.g. on game load / cell transition).
         void Reset();

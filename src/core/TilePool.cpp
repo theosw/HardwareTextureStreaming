@@ -57,11 +57,8 @@ namespace stt
         const std::uint32_t chunksNeeded = (minExtraTiles + m_chunkTiles - 1u) / m_chunkTiles;
         const std::uint32_t newTiles = std::min(m_budgetTiles, m_poolTiles + std::max(1u, chunksNeeded) * m_chunkTiles);
         if (newTiles <= m_poolTiles || !ResizeBuffer(newTiles)) {
-            // If D3D11 refuses to grow the pool further (VRAM limit or driver cap), clamp the
-            // advertised budget to the actual pool size so callers immediately fall back cleanly.
-            if (m_poolTiles > 0) {
-                m_budgetTiles = m_poolTiles;
-            }
+            // Do not permanently overwrite m_budgetTiles on a transient ResizeTilePool failure
+            // so future retries can recover once VRAM pressure subsides.
             return false;
         }
         InsertAndCoalesce(m_poolTiles, newTiles - m_poolTiles);

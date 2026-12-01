@@ -390,30 +390,53 @@ namespace stt::skse
         // are raw non-refcounted pointers (refCount == 0), so wrapping them in NiPointer would
         // IncRefCount (0 -> 1) and then DecRefCount (1 -> 0 -> DeleteThis())!
         CameraView dummyCam{};
-        std::vector<RE::NiAVObject*> localStack;
-        RE::NiSourceTexture* bookPageTex = nullptr;
+        std::unordered_set<const RE::NiAVObject*> visitedPreview;
+        auto traverseRawRoot = [&](RE::NiAVObject* root) {
+            if (!root) {
+                return;
+            }
+            std::vector<RE::NiAVObject*> stack;
+            stack.push_back(root);
+            while (!stack.empty()) {
+                RE::NiAVObject* obj = stack.back();
+                stack.pop_back();
+                if (!obj || !visitedPreview.insert(obj).second) {
+                    continue;
+                }
+                if (auto* geom = obj->AsGeometry()) {
+                    ProcessGeometry(geom, dummyCam, manager, true);
+                } else if (auto* node = obj->AsNode()) {
+                    for (const auto& childPtr : node->GetChildren()) {
+                        if (auto* child = childPtr.get()) {
+                            stack.push_back(child);
+                        }
+                    }
+                }
+            }
+        };
 
         if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
             const auto& rd = inv3d->GetRuntimeData();
             for (const auto& model : rd.loadedModels) {
                 if (model.spModel) {
-                    localStack.push_back(model.spModel.get());
+                    traverseRawRoot(model.spModel.get());
                 }
             }
             if (!rd.loadedModels.empty() && inv3d->tempRef) {
                 if (auto* temp3d = inv3d->tempRef->Get3D()) {
-                    localStack.push_back(temp3d);
+                    traverseRawRoot(temp3d);
                 }
             }
         }
+        // Hold ui3d->lock across traversal so menuObjects cannot be torn down underneath us.
         if (auto* ui3d = RE::UI3DSceneManager::GetSingleton()) {
             RE::BSSpinLockGuard lk(ui3d->lock);
             if (ui3d->shadowSceneNode) {
-                localStack.push_back(ui3d->shadowSceneNode);
+                traverseRawRoot(ui3d->shadowSceneNode);
             }
             for (const auto& menuObj : ui3d->menuObjects) {
                 if (menuObj) {
-                    localStack.push_back(menuObj.get());
+                    traverseRawRoot(menuObj.get());
                 }
             }
         }
@@ -421,83 +444,111 @@ namespace stt::skse
             if (auto bookMenu = ui->GetMenu<RE::BookMenu>(RE::BookMenu::MENU_NAME)) {
                 const auto& brd = bookMenu->GetRuntimeData();
                 if (brd.bookModel) {
-                    localStack.push_back(brd.bookModel.get());
+                    traverseRawRoot(brd.bookModel.get());
                 }
                 if (brd.pageTextGeo) {
-                    localStack.push_back(brd.pageTextGeo.get());
+                    traverseRawRoot(brd.pageTextGeo.get());
                 }
                 if (brd.pageTexture) {
-                    bookPageTex = brd.pageTexture;
-                }
-            }
-        }
-
-        if (bookPageTex) {
-            DemandEstimate bookDemand{};
-            bookDemand.requiredPixels = 16384.0f;
-            bookDemand.priority = 1e7f;
-            bookDemand.inFront = true;
-            if (SubmitSourceTexture(bookPageTex, bookDemand, manager, true)) {
-                ++m_passTexSubmits;
-            }
-        }
-
-        if (localStack.empty()) {
-            return;
-        }
-
-        std::unordered_set<const RE::NiAVObject*> visitedPreview;
-        while (!localStack.empty()) {
-            RE::NiAVObject* obj = localStack.back();
-            localStack.pop_back();
-            if (!obj || !visitedPreview.insert(obj).second) {
-                continue;
-            }
-            if (auto* geom = obj->AsGeometry()) {
-                ProcessGeometry(geom, dummyCam, manager, true);
-            } else if (auto* node = obj->AsNode()) {
-                for (const auto& childPtr : node->GetChildren()) {
-                    if (auto* child = childPtr.get()) {
-                        localStack.push_back(child);
+                    DemandEstimate bookDemand{};
+                    bookDemand.requiredPixels = 16384.0f;
+                    bookDemand.priority = 1e7f;
+                    bookDemand.inFront = true;
+                    if (SubmitSourceTexture(brd.pageTexture, bookDemand, manager, true)) {
+                        ++m_passTexSubmits;
                     }
                 }
             }
         }
     }
 
-    bool SceneScanner::ScanLoadScreenModel(TiledTextureManager& manager)
+    void SceneScanner::CaptureLoadScreenTextures(std::vector<LoadScreenTextureRef>& outTextures)
     {
-        if (!m_config.pin3DPreviewsFullRes) {
-            return false;
-        }
+        outTextures.clear();
 
         auto* ui = RE::UI::GetSingleton();
         if (!ui || (!ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) && !ui->IsMenuOpen(RE::MistMenu::MENU_NAME))) {
-            return false;
+            return;
         }
 
         auto mistMenu = ui->GetMenu<RE::MistMenu>(RE::MistMenu::MENU_NAME);
         if (!mistMenu || !mistMenu->OnStack()) {
-            return false;
+            return;
         }
+
+        std::unordered_set<ID3D11Texture2D*> seenTex;
+        auto recordSource = [&](RE::NiSourceTexture* src) {
+            if (!src || !src->rendererTexture || !src->rendererTexture->texture) {
+                return;
+            }
+            auto* tex2d = reinterpret_cast<ID3D11Texture2D*>(src->rendererTexture->texture);
+            if (!seenTex.insert(tex2d).second) {
+                return;
+            }
+            LoadScreenTextureRef ref{};
+            ref.texture = tex2d;
+            if (!src->name.empty()) {
+                ref.ddsPath.assign(src->name.c_str(), src->name.size());
+            }
+            outTextures.push_back(std::move(ref));
+        };
+
+        class SnapshotVisitor final : public RE::BSShaderProperty::ForEachVisitor
+        {
+        public:
+            explicit SnapshotVisitor(std::function<void(RE::NiSourceTexture*)> fn)
+                : m_fn(std::move(fn))
+            {
+            }
+            std::uint32_t Accept(RE::NiSourceTexture* a_texture) override
+            {
+                m_fn(a_texture);
+                return 1;
+            }
+        private:
+            std::function<void(RE::NiSourceTexture*)> m_fn;
+        };
+
+        auto gatherShaderProp = [&](RE::NiProperty* prop) {
+            if (!prop) {
+                return;
+            }
+            auto* shaderProp = netimmerse_cast<RE::BSShaderProperty*>(prop);
+            if (!shaderProp) {
+                return;
+            }
+            if (auto* mat = shaderProp->material) {
+                if (auto* lmat = skyrim_cast<RE::BSLightingShaderMaterialBase*>(mat)) {
+                    if (auto* ts = lmat->textureSet.get()) {
+                        for (int slot = 0; slot < static_cast<int>(RE::BSTextureSet::Texture::kTotal); ++slot) {
+                            RE::NiPointer<RE::NiSourceTexture> tex;
+                            ts->SetTexture(static_cast<RE::BSTextureSet::Texture>(slot), tex);
+                            if (tex) {
+                                recordSource(tex.get());
+                            }
+                        }
+                    }
+                    recordSource(lmat->diffuseTexture.get());
+                    recordSource(lmat->normalTexture.get());
+                    recordSource(lmat->rimSoftLightingTexture.get());
+                    recordSource(lmat->specularBackLightingTexture.get());
+                } else if (auto* emat = skyrim_cast<RE::BSEffectShaderMaterial*>(mat)) {
+                    recordSource(emat->sourceTexture.get());
+                    recordSource(emat->greyscaleTexture.get());
+                }
+            }
+            SnapshotVisitor visitor(recordSource);
+            shaderProp->ForEachTexture(visitor);
+        };
 
         const auto& rd = mistMenu->GetRuntimeData();
-        std::vector<RE::NiAVObject*> localStack;
-        if (rd.loadScreenModel) {
-            localStack.push_back(rd.loadScreenModel.get());
-        }
-
-        DemandEstimate loadDemand{};
-        loadDemand.requiredPixels = 16384.0f;
-        loadDemand.priority = 1e7f;
-        loadDemand.inFront = true;
-
-        std::uint32_t submitted = 0;
         if (rd.logoShaderProperty) {
-            GatherShaderPropertyTextures(rd.logoShaderProperty, loadDemand, manager, true, submitted);
+            gatherShaderProp(rd.logoShaderProperty);
         }
 
-        if (!localStack.empty()) {
+        if (rd.loadScreenModel) {
+            std::vector<RE::NiAVObject*> localStack;
+            localStack.push_back(rd.loadScreenModel.get());
             std::unordered_set<const RE::NiAVObject*> visited;
             while (!localStack.empty()) {
                 RE::NiAVObject* obj = localStack.back();
@@ -507,11 +558,11 @@ namespace stt::skse
                 }
                 if (auto* geom = obj->AsGeometry()) {
                     const auto& grd = geom->GetGeometryRuntimeData();
-                    GatherShaderPropertyTextures(grd.shaderProperty.get(), loadDemand, manager, true, submitted);
+                    gatherShaderProp(grd.shaderProperty.get());
                     if (auto* multi = geom->AsMultiIndexTriShape()) {
                         const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
                         if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
-                            GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), loadDemand, manager, true, submitted);
+                            gatherShaderProp(mrd.additionalShaderProperty.get());
                         }
                     }
                 } else if (auto* node = obj->AsNode()) {
@@ -523,8 +574,6 @@ namespace stt::skse
                 }
             }
         }
-
-        return submitted > 0;
     }
 
     float SceneScanner::GetOrComputeTexelFactor(RE::BSGeometry* geom)

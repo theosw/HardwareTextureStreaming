@@ -1373,4 +1373,82 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         manager.Shutdown();
     }
+
+    // Part D: Regression coverage for P0/P1 review fixes:
+    // 1. Truncated mip chain with no packed tail (2048x2048, 2 mips) keeps coarsest standard mip resident.
+    // 2. Rejected FrameCommitLockFn cleanly aborts deferred creation with zero leaks.
+    // 3. Pinned-only LoadingMenu snaps MinLOD to 0 even when mip 0 is already mapped mid-fade.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.fadeDurationMs = 500.0f;
+        cfg.vramReserveMB = 0;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+
+        // 1. Truncated 2-mip chain (1024x1024 + 512x512, both standard mips, NumPackedMips == 0).
+        D3D11_TEXTURE2D_DESC truncDesc = texDesc;
+        truncDesc.MipLevels = 2;
+        const auto truncHdrBytes = stt::BuildDX10DDSHeader(kDim, kDim, 2, DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto truncHdr = stt::ParseDDSHeader(truncHdrBytes);
+        REQUIRE(truncHdr.has_value());
+
+        ComPtr<ID3D11Texture2D> truncTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &truncDesc, subresources.data(), &truncTex,
+            "textures\\architecture\\truncated_2mip.dds", &*truncHdr, /*forceInitialFullRes=*/false));
+        // Must cap alwaysResidentMip at 1 (coarsest standard mip), NEVER 2 (out of bounds / 0 tiles mapped)!
+        REQUIRE(manager.GetTextureMappedTopMip(truncTex.Get()) == 1u);
+        REQUIRE(manager.GetTextureCurrentMinLod(truncTex.Get()) == 1.0f);
+        REQUIRE(manager.GetTelemetry().residentMipBytes > 0u);
+
+        // 2. Deferred creation with a rejecting FrameCommitLockFn must cleanly fail and leak 0 tracked entries.
+        manager.SetDeferAllGpuInits(true);
+        const std::uint32_t trackedBefore = manager.GetTelemetry().trackedTextures;
+        auto rejectCommit = [](bool (*)(void*), void*) -> bool { return false; };
+        ComPtr<ID3D11Texture2D> rejectedTex;
+        REQUIRE_FALSE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &rejectedTex,
+            "textures\\architecture\\rejected.dds", &*parsedHdr, /*forceInitialFullRes=*/false, rejectCommit));
+        REQUIRE(rejectedTex == nullptr);
+        REQUIRE(manager.GetTelemetry().trackedTextures == trackedBefore);
+
+        // 3. Mid-fade texture with mip 0 already mapped snaps straight to MinLOD 0.0 in pinned-only LoadingMenu mode.
+        manager.SetDeferAllGpuInits(false);
+        ComPtr<ID3D11Texture2D> midFadeTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &midFadeTex,
+            "textures\\actors\\dragon\\paarthurnax.dds", &*parsedHdr, /*forceInitialFullRes=*/true));
+        REQUIRE(manager.GetTextureMappedTopMip(midFadeTex.Get()) == 0u);
+        manager.TriggerFadeTestSweep();
+        REQUIRE(manager.GetTextureCurrentMinLod(midFadeTex.Get()).value_or(0.0f) > 0.0f);
+
+        manager.SetAllowExistingTextureOps(false);
+        manager.SetIoPaused(true);
+        manager.SetAllowPinnedPromotionsOnly(true);
+        manager.RecordDemand(midFadeTex.Get(), 16384.0f, 1e7f, /*pinnedFullRes=*/true);
+        manager.TickRenderThread(0.016);
+        context->Flush();
+        REQUIRE(manager.GetTextureCurrentMinLod(midFadeTex.Get()) == 0.0f);
+
+        truncTex.Reset();
+        midFadeTex.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
 }

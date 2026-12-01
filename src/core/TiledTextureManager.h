@@ -32,6 +32,11 @@ namespace stt
         const D3D11_SUBRESOURCE_DATA*,
         ID3D11Texture2D**);
 
+    // Optional callback used on deferred off-thread creations to acquire the render-frame
+    // mutex strictly around committing the PendingInit packet (between Renderer::End and the
+    // next Renderer::Begin), preventing a loader from returning an uninitialized texture mid-frame.
+    using FrameCommitLockFn = bool (*)(bool (*commitFn)(void*), void* ctx);
+
     struct ScanPassSummary
     {
         std::uint32_t totalActive = 0;
@@ -141,7 +146,8 @@ namespace stt
             ID3D11Texture2D** ppTexture2D,
             std::string_view knownDdsPath = {},
             const DDSHeaderInfo* knownDdsHeader = nullptr,
-            bool forceInitialFullRes = false);
+            bool forceInitialFullRes = false,
+            FrameCommitLockFn frameCommitLock = nullptr);
 
         // Hot-reloads runtime-tunable streaming config fields (LodBias, MaxResidentDimension,
         // MinResidentDimension, FadeDurationMs, EvictDelaySeconds, Exclusions, etc.) live.
@@ -310,6 +316,7 @@ namespace stt
             bool packedTailMapped = false;
 
             std::vector<MipState> standardMips; // Size == packedMipDesc.NumStandardMips
+            std::vector<TileAllocation> quarantinedAllocations; // Backing tiles kept until confirmed unmap/destruction
 
             std::uint32_t alwaysResidentMip = 0; // Coarsest standard mip always kept mapped (or NumStandardMips for tail-only)
             std::uint32_t minAllowedMip = 0;     // Respects MaxResidentDimension if set
@@ -345,7 +352,8 @@ namespace stt
         [[nodiscard]] std::uint32_t ComputeAlwaysResidentMip(
             std::uint32_t width,
             std::uint32_t height,
-            std::uint32_t numStandardMips) const noexcept;
+            std::uint32_t numStandardMips,
+            std::uint32_t numTilesForPackedMips) const noexcept;
         [[nodiscard]] std::uint32_t ComputeMinAllowedMip(
             std::uint32_t width,
             std::uint32_t height,
@@ -365,7 +373,10 @@ namespace stt
             bool* outAnySpanMapped = nullptr);
         bool UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
         bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
-        bool EvictColdestForTiles(std::uint32_t neededTiles, std::uint64_t excludeEntryId);
+        bool EvictColdestForTiles(
+            std::uint32_t neededTiles,
+            std::uint64_t excludeEntryId,
+            bool allowDuringLoading = false);
         bool EnsureCompactScratchBuffer(std::uint32_t neededTiles);
         bool RelocateStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, std::uint32_t targetEndTile);
         bool RelocatePackedTail(TiledTextureEntry& entry, std::uint32_t targetEndTile);
@@ -390,7 +401,7 @@ namespace stt
         void DispatchReadRequests(bool pinnedLiveOnly = false);
 
         void WorkerLoop();
-        void AttachDestroySentinel(ID3D11Texture2D* tex, std::uint64_t entryId);
+        [[nodiscard]] bool AttachDestroySentinel(ID3D11Texture2D* tex, std::uint64_t entryId);
 
         Microsoft::WRL::ComPtr<ID3D11Device2> m_device2;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext2> m_context2;

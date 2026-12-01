@@ -79,19 +79,24 @@ namespace stt::skse
                    std::tolower(static_cast<unsigned char>(path[len - 1])) == 's';
         }
 
-        bool IsPlausibleUserPtr(std::uintptr_t addr) noexcept
+        bool IsPlausibleUserAddr(std::uintptr_t addr) noexcept
         {
             return addr >= 0x0000000000010000ULL &&
-                   addr <= 0x00007FFFFFFFFFFFULL &&
-                   (addr & 0x7ULL) == 0ULL;
+                   addr <= 0x00007FFFFFFFFFFFULL;
+        }
+
+        bool IsPlausibleUserPtr(std::uintptr_t addr) noexcept
+        {
+            return IsPlausibleUserAddr(addr) && (addr & 0x7ULL) == 0ULL;
         }
 
         // M9: Verify memory is committed and readable (and NOT PAGE_GUARD / PAGE_NOACCESS)
         // via VirtualQuery before dereferencing speculative candidate pointers so we can never
         // consume another thread's stack guard page. Runs only once per unique archive (cached).
-        bool IsReadableMemory(std::uintptr_t addr, std::size_t byteCount) noexcept
+        bool IsReadableMemory(std::uintptr_t addr, std::size_t byteCount, bool require8ByteAlign = true) noexcept
         {
-            if (!IsPlausibleUserPtr(addr) || byteCount == 0u || addr > (UINTPTR_MAX - byteCount)) {
+            const bool plausible = require8ByteAlign ? IsPlausibleUserPtr(addr) : IsPlausibleUserAddr(addr);
+            if (!plausible || byteCount == 0u || addr > (UINTPTR_MAX - byteCount)) {
                 return false;
             }
             MEMORY_BASIC_INFORMATION mbi{};
@@ -167,7 +172,7 @@ namespace stt::skse
         {
             static_assert(offsetof(RE::BSFile, fileName) == 0x64);
             const auto nameAddr = reinterpret_cast<std::uintptr_t>(archiveBase) + offsetof(RE::BSFile, fileName);
-            if (!IsReadableMemory(nameAddr, 260u)) {
+            if (!IsReadableMemory(nameAddr, 260u, /*require8ByteAlign=*/false)) {
                 return false;
             }
             const char* rawName = reinterpret_cast<const char*>(nameAddr);
