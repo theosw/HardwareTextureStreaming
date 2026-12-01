@@ -284,6 +284,23 @@ namespace stt::skse
             const auto t = GetTelemetrySnapshot();
             const auto s = GetScannerTelemetry();
             const auto cfg = GetRuntimeConfig();
+            const auto compat = GetCoexistenceStatus();
+
+            if (compat.spsTextureStreamActive) {
+                smf::PushStyleColorText(kColRed);
+                smf::TextWrapped(
+                    "WARNING: Skyrim Performance Solution (SPS) Texture Streaming is enabled. "
+                    "Disable Texture Streaming in the SPS menu (or set bEnabled = false and bLoadReduced = false under [TextureStream] in SPS.ini) so both streamers do not conflict.");
+                smf::PopStyleColor();
+                smf::Spacing();
+            }
+            if (compat.textureDownscalerLoaded) {
+                smf::PushStyleColorText(kColYellow);
+                smf::TextWrapped(
+                    "WARNING: TextureDownscaler.dll is also loaded. Running two runtime texture downscalers/streamers together can cause broken textures or wasted VRAM.");
+                smf::PopStyleColor();
+                smf::Spacing();
+            }
 
             smf::SeparatorText("Status");
             if (!t.tiledResourcesSupported) {

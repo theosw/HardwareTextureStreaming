@@ -102,6 +102,18 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_s
     SKSE::Init(a_skse, SKSE::InitInfo{ .log = false });
     InitializeLogging(g_startupConfig.logLevel);
     logger::info("{} {} starting (Skyrim {})", Plugin::NAME, Plugin::VERSION_STRING, a_skse->RuntimeVersion().string());
+
+    // Guard against stale pre-rename SkyrimTiledTextures.dll left in SKSE\Plugins (e.g. from MO2 Merge):
+    // both DLLs hooking D3D11CreateDeviceAndSwapChain / Renderer::Begin simultaneously would collide.
+    const auto legacyDllPath = g_iniPath.parent_path() / L"SkyrimTiledTextures.dll";
+    if (::GetModuleHandleW(L"SkyrimTiledTextures.dll") != nullptr ||
+        std::filesystem::exists(legacyDllPath)) {
+        logger::error(
+            "[Startup] Legacy 'SkyrimTiledTextures.dll' detected alongside 'HardwareTextureStreaming.dll'. "
+            "Staying inactive to prevent a double-hook crash. Delete SkyrimTiledTextures.dll (or reinstall using Replace, not Merge).");
+        return false;
+    }
+
     if (!iniWarning.empty()) {
         logger::warn("[Config] {}", iniWarning);
     } else {

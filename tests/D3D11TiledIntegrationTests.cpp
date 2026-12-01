@@ -1592,4 +1592,150 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         manager.Shutdown();
     }
+
+    // Part F: Real-GPU concurrency test simulating Hitch Hunter's IdleGeometrySubmit Flush()
+    // racing with background CreateTexture2D(D3D11_RESOURCE_MISC_TILED).
+    // Verifies vtable slot 111 (ID3D11DeviceContext::Flush) serialization eliminates cross-thread
+    // driver hangs while preserving deferred GPU tile initialization.
+    {
+        struct FlushLockState
+        {
+            std::recursive_timed_mutex mtx;
+            ID3D11DeviceContext* targetCtx = nullptr;
+            void (STDMETHODCALLTYPE* origFlush)(ID3D11DeviceContext*) = nullptr;
+            std::atomic<std::uint64_t> serializedFlushes{ 0 };
+        };
+        static FlushLockState* g_testFlushState = nullptr;
+        static thread_local bool t_testHoldsLock = false;
+
+        auto hookedFlush = [](ID3D11DeviceContext* ctx) -> void {
+            auto* st = g_testFlushState;
+            if (!st || !st->origFlush) {
+                return;
+            }
+            if (!t_testHoldsLock && ctx == st->targetCtx) {
+                std::unique_lock<std::recursive_timed_mutex> lk(st->mtx, std::defer_lock);
+                if (lk.try_lock_for(std::chrono::milliseconds(250))) {
+                    t_testHoldsLock = true;
+                    st->serializedFlushes.fetch_add(1, std::memory_order_relaxed);
+                    st->origFlush(ctx);
+                    t_testHoldsLock = false;
+                    return;
+                }
+            }
+            st->origFlush(ctx);
+        };
+        void (STDMETHODCALLTYPE* hookPtr)(ID3D11DeviceContext*) = hookedFlush;
+
+        FlushLockState state{};
+        state.targetCtx = context.Get();
+        g_testFlushState = &state;
+
+        auto** ctxVtable = *reinterpret_cast<void***>(context.Get());
+        DWORD oldProt = 0;
+        REQUIRE(::VirtualProtect(&ctxVtable[111], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt) != 0);
+        state.origFlush = reinterpret_cast<void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*)>(ctxVtable[111]);
+        ::InterlockedExchangePointer(&ctxVtable[111], reinterpret_cast<void*>(hookPtr));
+        ::VirtualProtect(&ctxVtable[111], sizeof(void*), oldProt, &oldProt);
+
+        struct VtableRestoreGuard
+        {
+            void** slot;
+            void* orig;
+            ~VtableRestoreGuard()
+            {
+                DWORD p = 0;
+                if (::VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &p)) {
+                    ::InterlockedExchangePointer(slot, orig);
+                    ::VirtualProtect(slot, sizeof(void*), p, &p);
+                }
+                g_testFlushState = nullptr;
+            }
+        } restoreGuard{ &ctxVtable[111], reinterpret_cast<void*>(state.origFlush) };
+
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, nullptr));
+        manager.SetDeferAllGpuInits(true);
+        manager.SetAllowExistingTextureOps(false);
+
+        auto lockedCreate = [](ID3D11Device* dev, const D3D11_TEXTURE2D_DESC* d,
+                               const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out) -> HRESULT {
+            std::unique_lock<std::recursive_timed_mutex> lk(g_testFlushState->mtx, std::defer_lock);
+            if (!lk.try_lock_for(std::chrono::milliseconds(200))) {
+                return E_PENDING;
+            }
+            return dev->CreateTexture2D(d, init, out);
+        };
+        auto lockedCommit = [](bool (*fn)(void*), void* ctx) -> bool {
+            std::unique_lock<std::recursive_timed_mutex> lk(g_testFlushState->mtx, std::defer_lock);
+            if (!lk.try_lock_for(std::chrono::milliseconds(200))) {
+                return false;
+            }
+            return fn(ctx);
+        };
+
+        std::atomic<bool> loaderDone{ false };
+        std::vector<ComPtr<ID3D11Texture2D>> createdTextures;
+        constexpr int kTextureCreates = 64;
+        createdTextures.reserve(kTextureCreates);
+
+        // Loader thread creates tiled textures concurrently while render thread hammers Flush() + TickRenderThread.
+        std::thread loader([&] {
+            for (int i = 0; i < kTextureCreates; ++i) {
+                ComPtr<ID3D11Texture2D> tex;
+                const std::string path = std::format("textures\\clutter\\flush_race_{}.dds", i);
+                if (manager.TryCreateTiledTexture(
+                        lockedCreate, device.Get(), &texDesc, subresources.data(), &tex,
+                        path, &*parsedHdr, /*forceInitialFullRes=*/false, lockedCommit)) {
+                    createdTextures.push_back(std::move(tex));
+                }
+            }
+            loaderDone.store(true, std::memory_order_release);
+        });
+
+        while (!loaderDone.load(std::memory_order_acquire)) {
+            // Simulate out-of-frame Hitch Hunter IdleGeometrySubmit Flush() call!
+            context->Flush();
+            {
+                std::scoped_lock lk(state.mtx);
+                t_testHoldsLock = true;
+                manager.TickRenderThread(0.016);
+                t_testHoldsLock = false;
+            }
+        }
+        loader.join();
+
+        // Drain any remaining deferred inits.
+        for (int i = 0; i < 8; ++i) {
+            std::scoped_lock lk(state.mtx);
+            t_testHoldsLock = true;
+            manager.TickRenderThread(0.016);
+            t_testHoldsLock = false;
+            context->Flush();
+        }
+
+        REQUIRE(createdTextures.size() == kTextureCreates);
+        REQUIRE(state.serializedFlushes.load() > 0u);
+        REQUIRE(manager.GetTelemetry().pendingInitCount == 0u);
+        REQUIRE(manager.GetTelemetry().trackedTextures == kTextureCreates);
+
+        createdTextures.clear();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
 }

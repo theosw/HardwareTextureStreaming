@@ -17,6 +17,14 @@ namespace stt::skse
         std::uint32_t autoExcludedLoadScreenFolders = 0;
     };
 
+    struct CoexistenceStatus
+    {
+        bool spsLoaded = false;
+        bool spsTextureStreamActive = false;
+        bool textureDownscalerLoaded = false;
+        bool hitchHunterLoaded = false;
+    };
+
     // Installs D3D11CreateDeviceAndSwapChain pass-through hook (kPostLoad),
     // BSResource::Stream::DoRead load-time DDS path capture, and
     // BSGraphics::Renderer::Begin/End per-frame hooks (swapchain-free for full TRP/ENB/CS compatibility).
@@ -31,6 +39,7 @@ namespace stt::skse
     // Runtime control & telemetry API for SKSE Menu Framework UI and diagnostics.
     [[nodiscard]] StreamerTelemetry GetTelemetrySnapshot();
     [[nodiscard]] ScannerTelemetry GetScannerTelemetry();
+    [[nodiscard]] CoexistenceStatus GetCoexistenceStatus();
     [[nodiscard]] Config GetRuntimeConfig();
     void ApplyRuntimeConfigLive(const Config& newConfig);
     [[nodiscard]] bool SaveCurrentConfigToIni(std::string* errorOut = nullptr);

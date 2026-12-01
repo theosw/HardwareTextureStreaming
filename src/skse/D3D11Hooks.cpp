@@ -5,6 +5,8 @@
 #include "skse/SceneScanner.h"
 #include "skse/SkyrimDDSReader.h"
 
+#include <SimpleIni.h>
+
 #include <chrono>
 #include <mutex>
 
@@ -20,17 +22,20 @@ namespace stt::skse
         std::mutex g_attachMutex;
         bool g_deviceAttached = false;
         std::atomic<ID3D11Device*> g_attachedDevice{ nullptr };
+        std::atomic<ID3D11DeviceContext*> g_attachedContext{ nullptr };
         std::atomic<bool> g_acceptTiledCreations{ true };
         bool g_rendererBeginHooked = false;
         bool g_rendererEndHooked = false;
 
         // Serializes background CreateTexture2D(MISC_TILED) against the active D3D11 frame window
-        // (Renderer::Begin .. Renderer::End, including ENB/TRP Present) to avoid a cross-thread
-        // deadlock inside NVIDIA's nvwgf2umx D3D11 driver.
+        // (Renderer::Begin .. Renderer::End, including ENB/TRP Present) AND out-of-frame
+        // ID3D11DeviceContext::Flush() calls (e.g. Hitch Hunter IdleGeometrySubmit) to avoid a
+        // cross-thread deadlock inside NVIDIA's nvwgf2umx D3D11 driver.
         std::recursive_timed_mutex g_renderFrameMutex;
         thread_local bool t_holdsRenderFrameLock = false;
         std::atomic<std::uint32_t> g_frameLockWaiters{ 0 };
         std::atomic<std::uint64_t> g_createFrameLockTimeouts{ 0 };
+        std::atomic<std::uint64_t> g_serializedOutOfFrameFlushes{ 0 };
 
         std::uint32_t g_mainThreadId = 0;
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
@@ -220,8 +225,11 @@ namespace stt::skse
             D3D_FEATURE_LEVEL*,
             ID3D11DeviceContext**);
 
+        using ContextFlushFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+
         D3D11CreateDeviceAndSwapChainFn g_origD3D11CreateDeviceAndSwapChain = nullptr;
         std::atomic<CreateTexture2DFn> g_origCreateTexture2D{ nullptr };
+        std::atomic<ContextFlushFn> g_origContextFlush{ nullptr };
 
         using RendererBeginFn = void (*)(RE::BSGraphics::Renderer*, std::uint32_t);
         using RendererEndFn = void (*)(RE::BSGraphics::Renderer*);
@@ -451,6 +459,42 @@ namespace stt::skse
             return origFn ? origFn(device, desc, initialData, ppTexture2D) : E_FAIL;
         }
 
+        void STDMETHODCALLTYPE hk_ContextFlush(ID3D11DeviceContext* context)
+        {
+            const auto origFn = g_origContextFlush.load(std::memory_order_acquire);
+            if (!origFn) {
+                return;
+            }
+            // Inside Renderer::Begin .. Renderer::End we already hold g_renderFrameMutex (zero overhead).
+            // Outside the frame window (e.g. Hitch Hunter's IdleGeometrySubmit Flush() on the loading
+            // thread, or Community Shaders / ENB flushes), serialize Flush() against concurrent
+            // CreateTexture2D(D3D11_RESOURCE_MISC_TILED) to prevent the NVIDIA nvwgf2umx driver deadlock.
+            if (!t_holdsRenderFrameLock &&
+                context == g_attachedContext.load(std::memory_order_acquire)) {
+                std::unique_lock<std::recursive_timed_mutex> frameLock(g_renderFrameMutex, std::defer_lock);
+                if (frameLock.try_lock_for(std::chrono::milliseconds(250))) {
+                    struct FlagGuard
+                    {
+                        bool prev;
+                        FlagGuard() noexcept : prev(t_holdsRenderFrameLock) { t_holdsRenderFrameLock = true; }
+                        ~FlagGuard() noexcept { t_holdsRenderFrameLock = prev; }
+                    } guard;
+                    g_serializedOutOfFrameFlushes.fetch_add(1, std::memory_order_relaxed);
+                    origFn(context);
+                    frameLock.unlock();
+                    if (g_frameLockWaiters.load(std::memory_order_acquire) > 0u) {
+                        ::SwitchToThread();
+                    }
+                    return;
+                }
+                static std::atomic<std::uint32_t> s_flushTimeoutLogs{ 0 };
+                if (s_flushTimeoutLogs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                    logger::warn("[D3D11Hooks] ID3D11DeviceContext::Flush timed out acquiring frame lock; proceeding unserialized");
+                }
+            }
+            origFn(context);
+        }
+
         void AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context)
         {
             std::scoped_lock lk(g_attachMutex);
@@ -480,12 +524,22 @@ namespace stt::skse
             g_manager.SetAllowExistingTextureOps(false);
             g_scanner.Configure(g_config);
 
-            // Hook ID3D11Device::CreateTexture2D (vtable slot 5).
+            // Hook ID3D11Device::CreateTexture2D (vtable slot 5) and
+            // ID3D11DeviceContext::Flush (vtable slot 111) so out-of-frame Flush() calls from
+            // other mods (e.g. Hitch Hunter IdleGeometrySubmit) serialize with tiled texture creates.
             g_attachedDevice.store(device, std::memory_order_release);
+            g_attachedContext.store(context, std::memory_order_release);
             if (PatchVTableSlotAtomic(device, 5, &hk_CreateTexture2D, g_origCreateTexture2D)) {
                 logger::info("[D3D11Hooks] Hooked ID3D11Device::CreateTexture2D (vtable slot 5)");
+                if (PatchVTableSlotAtomic(context, 111, &hk_ContextFlush, g_origContextFlush)) {
+                    logger::info("[D3D11Hooks] Hooked ID3D11DeviceContext::Flush (vtable slot 111; out-of-frame flush serialization active)");
+                } else {
+                    g_attachedContext.store(nullptr, std::memory_order_release);
+                    logger::warn("[D3D11Hooks] Failed to hook ID3D11DeviceContext::Flush (vtable slot 111)");
+                }
             } else {
                 g_attachedDevice.store(nullptr, std::memory_order_release);
+                g_attachedContext.store(nullptr, std::memory_order_release);
                 logger::error("[D3D11Hooks] Failed to hook ID3D11Device::CreateTexture2D");
                 g_manager.Shutdown();
             }
@@ -626,7 +680,7 @@ namespace stt::skse
             const double vramBudMB = static_cast<double>(t.vram.budgetBytes) / (1024.0 * 1024.0);
             const double vramFreeMB = static_cast<double>(t.vram.freeBytes) / (1024.0 * 1024.0);
             logger::info(
-                "[Telemetry] active={} reserve={}({}) ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, unnamed={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}) fading={} pinned3D={} inFlight={} | "
+                "[Telemetry] active={} reserve={}({}) ioPaused={} tracked={} (bound={}, verified={}, loadCap={}, obs={}, unnamed={}, parseFail={}, asyncDds={}, pending={}, skipped={}, lockTimeouts={}, outFlushes={}) fading={} pinned3D={} inFlight={} | "
                 "pool={:.1f}/{:.1f} MiB (peak={:.1f}, budget={:.0f}, chunks={}, compact={}t) | "
                 "vram={:.0f}/{:.0f} MiB (free={:.0f}) | "
                 "logical={:.1f}/{:.1f} MiB (saved={:.1f} MiB) | promo={} evict={} passes={} scan={:.2f}ms",
@@ -645,6 +699,7 @@ namespace stt::skse
                 t.pendingInitCount,
                 t.totalSkipped,
                 g_createFrameLockTimeouts.load(std::memory_order_relaxed),
+                g_serializedOutOfFrameFlushes.load(std::memory_order_relaxed),
                 t.activeFadingTextures,
                 t.pinnedPreviewTextures,
                 t.inFlightReads,
@@ -879,6 +934,90 @@ namespace stt::skse
                 }
             }
         }
+        CoexistenceStatus DetectCoexistenceStatus()
+        {
+            CoexistenceStatus status{};
+            status.textureDownscalerLoaded = (::GetModuleHandleW(L"TextureDownscaler.dll") != nullptr);
+            status.hitchHunterLoaded = (::GetModuleHandleW(L"HitchHunter.dll") != nullptr);
+
+            if (HMODULE spsMod = ::GetModuleHandleW(L"SPS.dll")) {
+                status.spsLoaded = true;
+                // SPS enables [TextureStream] bEnabled=true & bLoadReduced=true by default unless overridden
+                // in SPS.ini or SPS_User.ini (saved by SPS's in-game menu).
+                bool spsEnabled = true;
+                bool spsLoadReduced = true;
+
+                auto parseBool = [](const char* val, bool fallback) -> bool {
+                    if (!val) {
+                        return fallback;
+                    }
+                    std::string s(val);
+                    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+                    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+                    for (char& c : s) {
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    if (s == "true" || s == "1" || s == "yes") return true;
+                    if (s == "false" || s == "0" || s == "no") return false;
+                    return fallback;
+                };
+
+                auto applySpsIni = [&](const std::filesystem::path& path) {
+                    if (!std::filesystem::exists(path)) {
+                        return;
+                    }
+                    CSimpleIniA ini;
+                    ini.SetUnicode();
+                    if (ini.LoadFile(path.c_str()) < 0) {
+                        return;
+                    }
+                    if (const char* v = ini.GetValue("TextureStream", "bEnabled", nullptr)) {
+                        spsEnabled = parseBool(v, spsEnabled);
+                    }
+                    if (const char* v = ini.GetValue("TextureStream", "bLoadReduced", nullptr)) {
+                        spsLoadReduced = parseBool(v, spsLoadReduced);
+                    }
+                };
+
+                wchar_t spsPathBuf[MAX_PATH]{};
+                if (::GetModuleFileNameW(spsMod, spsPathBuf, MAX_PATH) > 0) {
+                    const auto spsDir = std::filesystem::path(spsPathBuf).parent_path();
+                    applySpsIni(spsDir / L"SPS.ini");
+                    applySpsIni(spsDir / L"SPS_User.ini");
+                }
+                status.spsTextureStreamActive = spsEnabled || spsLoadReduced;
+            }
+            return status;
+        }
+
+        void LogCoexistenceStatusOnce()
+        {
+            static bool s_logged = false;
+            if (s_logged) {
+                return;
+            }
+            s_logged = true;
+            const auto status = DetectCoexistenceStatus();
+            if (status.spsLoaded) {
+                if (status.spsTextureStreamActive) {
+                    logger::warn(
+                        "[Coexistence] SPS.dll detected with [TextureStream] enabled! "
+                        "Disable Texture Streaming in the SPS in-game menu or set bEnabled=false and bLoadReduced=false "
+                        "under [TextureStream] in SPS.ini so both texture streamers do not conflict.");
+                } else {
+                    logger::info("[Coexistence] SPS.dll detected with [TextureStream] disabled (coexistence OK)");
+                }
+            }
+            if (status.textureDownscalerLoaded) {
+                logger::warn(
+                    "[Coexistence] TextureDownscaler.dll detected alongside HardwareTextureStreaming. "
+                    "Use only one runtime texture downscaler/streamer at a time.");
+            }
+            if (status.hitchHunterLoaded) {
+                logger::info(
+                    "[Coexistence] HitchHunter.dll detected; ID3D11DeviceContext::Flush serialization active for IdleGeometrySubmit safety");
+            }
+        }
     }
 
     void InstallEarlyHooks(const Config& config, std::uint32_t mainThreadId, std::filesystem::path iniPath)
@@ -945,6 +1084,7 @@ namespace stt::skse
         }
         g_dataLoaded.store(true, std::memory_order_release);
         HarvestLoadScreenExclusions();
+        LogCoexistenceStatusOnce();
         if (!g_loadScreenSinkRegistered) {
             if (auto* ui = RE::UI::GetSingleton()) {
                 ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_loadScreenMenuSink);
@@ -973,6 +1113,11 @@ namespace stt::skse
         s.previewMenuOpen = g_previewMenuOpen.load(std::memory_order_relaxed);
         s.autoExcludedLoadScreenFolders = static_cast<std::uint32_t>(g_autoLoadScreenExclusions.size());
         return s;
+    }
+
+    CoexistenceStatus GetCoexistenceStatus()
+    {
+        return DetectCoexistenceStatus();
     }
 
     Config GetRuntimeConfig()
