@@ -115,13 +115,28 @@ namespace stt::skse
         }
         std::string hdrErr;
         const auto liveHdr = ParseDDSHeader(std::span<const std::uint8_t>(hdrBuf.data(), hdrLen), &hdrErr);
-        if (!liveHdr ||
-            liveHdr->width != header.width ||
-            liveHdr->height != header.height ||
-            liveHdr->mipCount != header.mipCount ||
-            liveHdr->format != header.format ||
-            liveHdr->mips.size() != header.mips.size() ||
-            liveHdr->mips[firstMip].byteOffset != header.mips[firstMip].byteOffset) {
+        bool hdrMatch =
+            liveHdr &&
+            liveHdr->width == header.width &&
+            liveHdr->height == header.height &&
+            liveHdr->mipCount == header.mipCount &&
+            liveHdr->format == header.format &&
+            liveHdr->expand24To32 == header.expand24To32 &&
+            liveHdr->isCubemap == header.isCubemap &&
+            liveHdr->isVolume == header.isVolume &&
+            liveHdr->mips.size() == header.mips.size();
+        if (hdrMatch) {
+            for (std::uint32_t m = firstMip; m <= lastMipInclusive; ++m) {
+                const auto& a = liveHdr->mips[m];
+                const auto& b = header.mips[m];
+                if (a.byteOffset != b.byteOffset || a.byteSize != b.byteSize ||
+                    a.rowPitch != b.rowPitch || a.slicePitch != b.slicePitch) {
+                    hdrMatch = false;
+                    break;
+                }
+            }
+        }
+        if (!hdrMatch) {
             if (errorOut) {
                 *errorOut = "DDS header mismatch during ReadMips for " + pathStr +
                     (hdrErr.empty() ? "" : (": " + hdrErr));
@@ -130,14 +145,18 @@ namespace stt::skse
         }
 
         const std::uint64_t targetOffset = header.mips[firstMip].byteOffset;
-        if (targetOffset > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-            if (errorOut) *errorOut = "DDS mip offset exceeds 32-bit BSResource seek limit";
+        if (targetOffset < hdrLen ||
+            targetOffset > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            if (errorOut) *errorOut = "DDS mip offset out of BSResource seek range";
             return false;
         }
-        if (targetOffset != hdrLen) {
-            stream.seek(static_cast<std::int32_t>(targetOffset));
+        // BSResourceNiBinaryStream::seek is RELATIVE (kCur) on both SE 1.5.97 and AE 1.6.x!
+        // We already consumed hdrLen bytes reading the header above, so seek by (targetOffset - hdrLen).
+        const std::uint64_t delta = targetOffset - hdrLen;
+        if (delta > 0) {
+            stream.seek(static_cast<std::int32_t>(delta));
             if (stream.tell() != static_cast<std::uint32_t>(targetOffset)) {
-                if (errorOut) *errorOut = "BSResource seek did not reach expected mip offset";
+                if (errorOut) *errorOut = "BSResource relative seek did not reach expected mip offset";
                 return false;
             }
         }

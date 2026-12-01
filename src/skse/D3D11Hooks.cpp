@@ -42,6 +42,7 @@ namespace stt::skse
         std::mutex g_configMutex;
         std::mutex g_loadScreenPinMutex;
         std::vector<LoadScreenTextureRef> g_loadScreenPinnedTextures;
+        std::atomic<bool> g_loadScreenSnapshotRefreshPending{ false };
         bool g_loadScreenSinkRegistered = false;
         std::vector<std::string> g_autoLoadScreenExclusions;
         constexpr double kPostLoadSettleSec = 0.10;
@@ -266,6 +267,13 @@ namespace stt::skse
             }
             std::vector<LoadScreenTextureRef> captured;
             SceneScanner::CaptureLoadScreenTextures(captured);
+            // Bind paths ONLY on the main thread right when capturing the live MistMenu snapshot
+            // (never re-bind from the loading render thread later).
+            for (const auto& item : captured) {
+                if (item.texture && !item.ddsPath.empty()) {
+                    g_manager.BindTexturePath(item.texture.Get(), item.ddsPath);
+                }
+            }
             std::scoped_lock lk(g_loadScreenPinMutex);
             g_loadScreenPinnedTextures = std::move(captured);
         }
@@ -276,8 +284,9 @@ namespace stt::skse
             g_loadScreenPinnedTextures.clear();
         }
 
-        // Thread-safe on the loading render thread: reads only opaque ID3D11Texture2D* lookup keys
-        // snapshotted on the main thread (never touches RE::UI, MistMenu, or NiAVObject off-thread).
+        // Thread-safe on the loading render thread: holds owning ComPtr<ID3D11Texture2D> copies
+        // captured on the main thread (never touches RE::UI, MistMenu, or NiAVObject off-thread
+        // and never risks raw-pointer address reuse).
         bool SubmitLoadScreenSnapshotPins()
         {
             if (!g_pin3DPreviewsFullRes.load(std::memory_order_relaxed)) {
@@ -295,10 +304,7 @@ namespace stt::skse
                 if (!item.texture) {
                     continue;
                 }
-                if (!item.ddsPath.empty()) {
-                    g_manager.BindTexturePath(item.texture, item.ddsPath);
-                }
-                g_manager.RecordDemand(item.texture, 16384.0f, 1e7f, /*pinnedFullRes=*/true);
+                g_manager.RecordDemand(item.texture.Get(), 16384.0f, 1e7f, /*pinnedFullRes=*/true);
             }
             return true;
         }
@@ -315,8 +321,13 @@ namespace stt::skse
                 }
                 if (event->menuName == RE::LoadingMenu::MENU_NAME || event->menuName == RE::MistMenu::MENU_NAME) {
                     if (event->opening) {
-                        RefreshLoadScreenSnapshotOnMainThread();
-                    } else if (event->menuName == RE::LoadingMenu::MENU_NAME) {
+                        if (g_mainThreadId != 0 && ::GetCurrentThreadId() == g_mainThreadId) {
+                            RefreshLoadScreenSnapshotOnMainThread();
+                        } else {
+                            g_loadScreenSnapshotRefreshPending.store(true, std::memory_order_release);
+                        }
+                    } else {
+                        g_loadScreenSnapshotRefreshPending.store(false, std::memory_order_release);
                         ClearLoadScreenSnapshot();
                     }
                 }
@@ -329,9 +340,13 @@ namespace stt::skse
         std::chrono::milliseconds RenderFrameLockTimeoutForCurrentThread() noexcept
         {
             const std::uint32_t curTid = ::GetCurrentThreadId();
-            // Async BSResource loader threads can wait across a heavy 5120x1440 ENB frame (up to 200ms)
-            // instead of falling back permanently to non-tiled full-res textures; keep main thread crisp at 25ms.
-            return (g_mainThreadId != 0 && curTid != g_mainThreadId)
+            // Async BSResource loader threads—and the main thread while the loading render thread
+            // is driving LoadingMenu—can wait across a heavy ENB frame (up to 200ms) instead of
+            // falling back permanently to non-tiled full-res textures.
+            const bool isLoaderContext =
+                (g_mainThreadId != 0 && curTid != g_mainThreadId) ||
+                g_loadingRenderThreadActive.load(std::memory_order_acquire);
+            return isLoaderContext
                 ? std::chrono::milliseconds(200)
                 : std::chrono::milliseconds(25);
         }
@@ -751,7 +766,9 @@ namespace stt::skse
                     g_manager.SetSnapFades(false);
                     bool hasLoadScreenModel = false;
                     if (!g_config.compatibilityProbeOnly && inTransition && focusSettled) {
-                        RefreshLoadScreenSnapshotOnMainThread();
+                        if (g_loadScreenSnapshotRefreshPending.exchange(false, std::memory_order_acq_rel)) {
+                            RefreshLoadScreenSnapshotOnMainThread();
+                        }
                         hasLoadScreenModel = SubmitLoadScreenSnapshotPins();
                     }
                     g_manager.SetAllowPinnedPromotionsOnly(hasLoadScreenModel);

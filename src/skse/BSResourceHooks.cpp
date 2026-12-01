@@ -42,7 +42,7 @@ namespace stt::skse
         std::shared_mutex g_openedStreamMutex;
         std::unordered_map<const void*, std::string> g_openedStreamPaths;
 
-        void RecordOpenedDdsStream(const RE::BSResource::Stream* stream, const char* rawPath)
+        void RecordOpenedDdsStream(const RE::BSResource::Stream* stream, const char* rawPath, bool overwriteExisting)
         {
             if (!stream || !rawPath) {
                 return;
@@ -52,10 +52,22 @@ namespace stt::skse
                 return;
             }
             std::unique_lock lk(g_openedStreamMutex);
+            if (!overwriteExisting && g_openedStreamPaths.find(stream) != g_openedStreamPaths.end()) {
+                return;
+            }
             if (g_openedStreamPaths.size() >= 4096u) {
                 g_openedStreamPaths.clear();
             }
             g_openedStreamPaths[stream] = std::move(norm);
+        }
+
+        void EraseOpenedDdsStream(const RE::BSResource::Stream* stream)
+        {
+            if (!stream) {
+                return;
+            }
+            std::unique_lock lk(g_openedStreamMutex);
+            g_openedStreamPaths.erase(stream);
         }
 
         std::string TakeOpenedDdsStreamPath(const RE::BSResource::Stream* stream)
@@ -71,6 +83,25 @@ namespace stt::skse
             std::string path = std::move(it->second);
             g_openedStreamPaths.erase(it);
             return path;
+        }
+
+        template <typename FnT>
+        bool PatchVTableSlotAtomic(std::uintptr_t vtableAddr, std::size_t index, FnT replacement, std::atomic<FnT>& outOriginal)
+        {
+            if (!vtableAddr) {
+                return false;
+            }
+            auto** vtable = reinterpret_cast<void**>(vtableAddr);
+            DWORD oldProtect = 0;
+            if (!::VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+                return false;
+            }
+            // Publish the original pointer BEFORE swapping the slot so concurrent callers entering
+            // the hook immediately after the swap always observe a valid original function pointer.
+            outOriginal.store(reinterpret_cast<FnT>(vtable[index]), std::memory_order_release);
+            ::InterlockedExchangePointer(&vtable[index], reinterpret_cast<void*>(replacement));
+            ::VirtualProtect(&vtable[index], sizeof(void*), oldProtect, &oldProtect);
+            return true;
         }
 
         struct CachedBsaEntry
@@ -102,13 +133,13 @@ namespace stt::skse
             RE::BSResource::Location*&,
             bool);
 
-        DoReadFn g_origLooseDoRead = nullptr;
-        DoReadFn g_origArchiveDoRead = nullptr;
-        DoReadFn g_origCompressedArchiveDoRead = nullptr;
-        DoCreateStreamFn g_origGlobalDoCreateStream = nullptr;
-        DoCreateStreamFn g_origGlobalPathsDoCreateStream = nullptr;
-        DoCreateAsyncStreamFn g_origGlobalDoCreateAsyncStream = nullptr;
-        DoCreateAsyncStreamFn g_origLooseLocDoCreateAsyncStream = nullptr;
+        std::atomic<DoReadFn> g_origLooseDoRead{ nullptr };
+        std::atomic<DoReadFn> g_origArchiveDoRead{ nullptr };
+        std::atomic<DoReadFn> g_origCompressedArchiveDoRead{ nullptr };
+        std::atomic<DoCreateStreamFn> g_origGlobalDoCreateStream{ nullptr };
+        std::atomic<DoCreateStreamFn> g_origGlobalPathsDoCreateStream{ nullptr };
+        std::atomic<DoCreateAsyncStreamFn> g_origGlobalDoCreateAsyncStream{ nullptr };
+        std::atomic<DoCreateAsyncStreamFn> g_origLooseLocDoCreateAsyncStream{ nullptr };
 
         bool EndsWithDdsIgnoreCase(const char* path) noexcept
         {
@@ -576,19 +607,10 @@ namespace stt::skse
                 buffer,
                 static_cast<std::size_t>(bytesRead),
                 [self, sourceKind, isArchiveStream, &sampleCounter]() -> std::string {
-                    // Fast path: exact asset path captured directly at DoCreateStream (loose + BSA).
-                    if (std::string opened = TakeOpenedDdsStreamPath(self); !opened.empty()) {
-                        if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
-                            const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
-                            if (idx < 4u) {
-                                logger::info("[BSResourceHooks] Captured {} DDS (via DoCreateStream): '{}'", sourceKind, opened);
-                            }
-                        }
-                        return opened;
-                    }
-
+                    // Prefer the stream's own authoritative name when available (and drain any cached open entry).
                     RE::BSFixedString name;
                     if (self->DoGetName(name) && !name.empty()) {
+                        EraseOpenedDdsStream(self);
                         std::string s(name.c_str(), name.size());
                         if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
                             const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
@@ -597,6 +619,17 @@ namespace stt::skse
                             }
                         }
                         return s;
+                    }
+
+                    // Fast path for embedNames=false BSAs: exact asset path captured at DoCreateStream.
+                    if (std::string opened = TakeOpenedDdsStreamPath(self); !opened.empty()) {
+                        if (sampleCounter.load(std::memory_order_relaxed) < 4u) {
+                            const auto idx = sampleCounter.fetch_add(1, std::memory_order_relaxed);
+                            if (idx < 4u) {
+                                logger::info("[BSResourceHooks] Captured {} DDS (via DoCreateStream): '{}'", sourceKind, opened);
+                            }
+                        }
+                        return opened;
                     }
 
                     // Fallback for embedNames=false BSAs opened outside GlobalLocations/GlobalPaths.
@@ -618,7 +651,8 @@ namespace stt::skse
             std::uint64_t a_toRead,
             std::uint64_t& a_read)
         {
-            const auto err = g_origLooseDoRead(self, a_buffer, a_toRead, a_read);
+            const auto orig = g_origLooseDoRead.load(std::memory_order_acquire);
+            const auto err = orig(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
                 HandleObservedRead(self, "LooseFile", false, g_loggedLooseSamples, a_buffer, a_read);
             }
@@ -631,7 +665,8 @@ namespace stt::skse
             std::uint64_t a_toRead,
             std::uint64_t& a_read)
         {
-            const auto err = g_origArchiveDoRead(self, a_buffer, a_toRead, a_read);
+            const auto orig = g_origArchiveDoRead.load(std::memory_order_acquire);
+            const auto err = orig(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
                 HandleObservedRead(self, "Archive", true, g_loggedArchiveSamples, a_buffer, a_read);
             }
@@ -644,7 +679,8 @@ namespace stt::skse
             std::uint64_t a_toRead,
             std::uint64_t& a_read)
         {
-            const auto err = g_origCompressedArchiveDoRead(self, a_buffer, a_toRead, a_read);
+            const auto orig = g_origCompressedArchiveDoRead.load(std::memory_order_acquire);
+            const auto err = orig(self, a_buffer, a_toRead, a_read);
             if (err == RE::BSResource::ErrorCode::kNone) {
                 HandleObservedRead(self, "CompressedArchive", true, g_loggedCompressedSamples, a_buffer, a_read);
             }
@@ -715,14 +751,20 @@ namespace stt::skse
             RE::BSResource::Location*& a_location,
             bool a_readOnly)
         {
-            const auto err = g_origGlobalDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
-            if (err == RE::BSResource::ErrorCode::kNone && a_stream && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
-                RecordOpenedDdsStream(a_stream.get(), a_path);
-                if (g_loggedStreamOpenSamples.load(std::memory_order_relaxed) < 4u) {
-                    const auto idx = g_loggedStreamOpenSamples.fetch_add(1, std::memory_order_relaxed);
-                    if (idx < 4u) {
-                        logger::info("[BSResourceHooks] Opened DDS stream (GlobalLocations): '{}'", a_path);
+            const auto orig = g_origGlobalDoCreateStream.load(std::memory_order_acquire);
+            const auto err = orig(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone && a_stream) {
+                if (!t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
+                    RecordOpenedDdsStream(a_stream.get(), a_path, /*overwriteExisting=*/true);
+                    if (g_loggedStreamOpenSamples.load(std::memory_order_relaxed) < 4u) {
+                        const auto idx = g_loggedStreamOpenSamples.fetch_add(1, std::memory_order_relaxed);
+                        if (idx < 4u) {
+                            logger::info("[BSResourceHooks] Opened DDS stream (GlobalLocations): '{}'", a_path);
+                        }
                     }
+                } else {
+                    // Evict any stale mapping if a recycled Stream* address opens a non-DDS or internal stream.
+                    EraseOpenedDdsStream(a_stream.get());
                 }
             }
             return err;
@@ -735,9 +777,15 @@ namespace stt::skse
             RE::BSResource::Location*& a_location,
             bool a_readOnly)
         {
-            const auto err = g_origGlobalPathsDoCreateStream(self, a_path, a_stream, a_location, a_readOnly);
-            if (err == RE::BSResource::ErrorCode::kNone && a_stream && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
-                RecordOpenedDdsStream(a_stream.get(), a_path);
+            const auto orig = g_origGlobalPathsDoCreateStream.load(std::memory_order_acquire);
+            const auto err = orig(self, a_path, a_stream, a_location, a_readOnly);
+            if (err == RE::BSResource::ErrorCode::kNone && a_stream) {
+                if (!t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
+                    // Preserve any more-specific inner path already recorded by GlobalLocations.
+                    RecordOpenedDdsStream(a_stream.get(), a_path, /*overwriteExisting=*/false);
+                } else {
+                    EraseOpenedDdsStream(a_stream.get());
+                }
             }
             return err;
         }
@@ -749,7 +797,8 @@ namespace stt::skse
             RE::BSResource::Location*& a_location,
             bool a_readOnly)
         {
-            const auto err = g_origGlobalDoCreateAsyncStream(self, a_path, a_out, a_location, a_readOnly);
+            const auto orig = g_origGlobalDoCreateAsyncStream.load(std::memory_order_acquire);
+            const auto err = orig(self, a_path, a_out, a_location, a_readOnly);
             if (err == RE::BSResource::ErrorCode::kNone && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
                 g_asyncDdsCreateCount.fetch_add(1, std::memory_order_relaxed);
                 if (g_loggedAsyncSamples.load(std::memory_order_relaxed) < 5u) {
@@ -770,7 +819,8 @@ namespace stt::skse
             RE::BSResource::Location*& a_location,
             bool a_readOnly)
         {
-            const auto err = g_origLooseLocDoCreateAsyncStream(self, a_path, a_out, a_location, a_readOnly);
+            const auto orig = g_origLooseLocDoCreateAsyncStream.load(std::memory_order_acquire);
+            const auto err = orig(self, a_path, a_out, a_location, a_readOnly);
             if (err == RE::BSResource::ErrorCode::kNone && !t_inInternalDdsRead && EndsWithDdsIgnoreCase(a_path)) {
                 g_asyncDdsCreateCount.fetch_add(1, std::memory_order_relaxed);
                 if (g_loggedAsyncSamples.load(std::memory_order_relaxed) < 5u) {
@@ -814,35 +864,28 @@ namespace stt::skse
                 ? RE::BSResource::LooseFileStream::VTABLE[1]
                 : RE::BSResource::LooseFileStream::VTABLE[0];
             REL::Relocation<std::uintptr_t> vtbl{ looseStreamVtblId };
-            g_origLooseDoRead = reinterpret_cast<DoReadFn>(
-                vtbl.write_vfunc(kDoReadVFuncIndex, &hk_LooseDoRead));
+            PatchVTableSlotAtomic(vtbl.address(), kDoReadVFuncIndex, &hk_LooseDoRead, g_origLooseDoRead);
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::ArchiveStream::VTABLE[0] };
-            g_origArchiveDoRead = reinterpret_cast<DoReadFn>(
-                vtbl.write_vfunc(kDoReadVFuncIndex, &hk_ArchiveDoRead));
+            PatchVTableSlotAtomic(vtbl.address(), kDoReadVFuncIndex, &hk_ArchiveDoRead, g_origArchiveDoRead);
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::CompressedArchiveStream::VTABLE[0] };
-            g_origCompressedArchiveDoRead = reinterpret_cast<DoReadFn>(
-                vtbl.write_vfunc(kDoReadVFuncIndex, &hk_CompressedArchiveDoRead));
+            PatchVTableSlotAtomic(vtbl.address(), kDoReadVFuncIndex, &hk_CompressedArchiveDoRead, g_origCompressedArchiveDoRead);
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalLocations::VTABLE[0] };
-            g_origGlobalDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
-                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalDoCreateStream));
-            g_origGlobalDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
-                vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream));
+            PatchVTableSlotAtomic(vtbl.address(), kDoCreateStreamVFuncIndex, &hk_GlobalDoCreateStream, g_origGlobalDoCreateStream);
+            PatchVTableSlotAtomic(vtbl.address(), kDoCreateAsyncStreamVFuncIndex, &hk_GlobalDoCreateAsyncStream, g_origGlobalDoCreateAsyncStream);
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::GlobalPaths::VTABLE[0] };
-            g_origGlobalPathsDoCreateStream = reinterpret_cast<DoCreateStreamFn>(
-                vtbl.write_vfunc(kDoCreateStreamVFuncIndex, &hk_GlobalPathsDoCreateStream));
+            PatchVTableSlotAtomic(vtbl.address(), kDoCreateStreamVFuncIndex, &hk_GlobalPathsDoCreateStream, g_origGlobalPathsDoCreateStream);
         }
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::BSResource::LooseFileLocation::VTABLE[0] };
-            g_origLooseLocDoCreateAsyncStream = reinterpret_cast<DoCreateAsyncStreamFn>(
-                vtbl.write_vfunc(kDoCreateAsyncStreamVFuncIndex, &hk_LooseLocDoCreateAsyncStream));
+            PatchVTableSlotAtomic(vtbl.address(), kDoCreateAsyncStreamVFuncIndex, &hk_LooseLocDoCreateAsyncStream, g_origLooseLocDoCreateAsyncStream);
         }
 
         g_hooksInstalled = true;

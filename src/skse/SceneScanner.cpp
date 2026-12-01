@@ -428,16 +428,110 @@ namespace stt::skse
                 }
             }
         }
-        // Hold ui3d->lock across traversal so menuObjects cannot be torn down underneath us.
+        // Hold ui3d->lock ONLY while collecting texture refs from ui3d's scene graph, then release
+        // ui3d->lock BEFORE calling into TiledTextureManager (avoids nested lock holds).
+        std::vector<LoadScreenTextureRef> ui3dCaptured;
         if (auto* ui3d = RE::UI3DSceneManager::GetSingleton()) {
-            RE::BSSpinLockGuard lk(ui3d->lock);
-            if (ui3d->shadowSceneNode) {
-                traverseRawRoot(ui3d->shadowSceneNode);
-            }
-            for (const auto& menuObj : ui3d->menuObjects) {
-                if (menuObj) {
-                    traverseRawRoot(menuObj.get());
+            std::unordered_set<ID3D11Texture2D*> seenUi3dTex;
+            auto recordUi3dSource = [&](RE::NiSourceTexture* src) {
+                if (!src || !src->rendererTexture || !src->rendererTexture->texture) {
+                    return;
                 }
+                auto* tex2d = reinterpret_cast<ID3D11Texture2D*>(src->rendererTexture->texture);
+                if (!seenUi3dTex.insert(tex2d).second) {
+                    return;
+                }
+                LoadScreenTextureRef ref{};
+                ref.texture = tex2d;
+                if (!src->name.empty()) {
+                    ref.ddsPath.assign(src->name.c_str(), src->name.size());
+                }
+                ui3dCaptured.push_back(std::move(ref));
+            };
+            class Ui3dVisitor final : public RE::BSShaderProperty::ForEachVisitor
+            {
+            public:
+                explicit Ui3dVisitor(std::function<void(RE::NiSourceTexture*)> fn)
+                    : m_fn(std::move(fn))
+                {
+                }
+                std::uint32_t Accept(RE::NiSourceTexture* a_texture) override
+                {
+                    m_fn(a_texture);
+                    return 1;
+                }
+            private:
+                std::function<void(RE::NiSourceTexture*)> m_fn;
+            };
+            auto gatherUi3dProp = [&](RE::NiProperty* prop) {
+                auto* shaderProp = prop ? netimmerse_cast<RE::BSShaderProperty*>(prop) : nullptr;
+                if (!shaderProp) {
+                    return;
+                }
+                if (auto* mat = shaderProp->material) {
+                    if (auto* lmat = skyrim_cast<RE::BSLightingShaderMaterialBase*>(mat)) {
+                        recordUi3dSource(lmat->diffuseTexture.get());
+                        recordUi3dSource(lmat->normalTexture.get());
+                        recordUi3dSource(lmat->rimSoftLightingTexture.get());
+                        recordUi3dSource(lmat->specularBackLightingTexture.get());
+                    } else if (auto* emat = skyrim_cast<RE::BSEffectShaderMaterial*>(mat)) {
+                        recordUi3dSource(emat->sourceTexture.get());
+                        recordUi3dSource(emat->greyscaleTexture.get());
+                    }
+                }
+                Ui3dVisitor visitor(recordUi3dSource);
+                shaderProp->ForEachTexture(visitor);
+            };
+            auto collectUi3dRoot = [&](RE::NiAVObject* root) {
+                if (!root) {
+                    return;
+                }
+                std::vector<RE::NiAVObject*> stack;
+                stack.push_back(root);
+                while (!stack.empty()) {
+                    RE::NiAVObject* obj = stack.back();
+                    stack.pop_back();
+                    if (!obj || !visitedPreview.insert(obj).second) {
+                        continue;
+                    }
+                    if (auto* geom = obj->AsGeometry()) {
+                        const auto& grd = geom->GetGeometryRuntimeData();
+                        gatherUi3dProp(grd.shaderProperty.get());
+                        if (auto* multi = geom->AsMultiIndexTriShape()) {
+                            const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+                            if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
+                                gatherUi3dProp(mrd.additionalShaderProperty.get());
+                            }
+                        }
+                    } else if (auto* node = obj->AsNode()) {
+                        for (const auto& childPtr : node->GetChildren()) {
+                            if (auto* child = childPtr.get()) {
+                                stack.push_back(child);
+                            }
+                        }
+                    }
+                }
+            };
+            {
+                RE::BSSpinLockGuard lk(ui3d->lock);
+                if (ui3d->shadowSceneNode) {
+                    collectUi3dRoot(ui3d->shadowSceneNode);
+                }
+                for (const auto& menuObj : ui3d->menuObjects) {
+                    if (menuObj) {
+                        collectUi3dRoot(menuObj.get());
+                    }
+                }
+            }
+            for (const auto& item : ui3dCaptured) {
+                if (!item.texture) {
+                    continue;
+                }
+                if (!item.ddsPath.empty()) {
+                    manager.BindTexturePath(item.texture.Get(), item.ddsPath);
+                }
+                manager.RecordDemand(item.texture.Get(), 16384.0f, 1e7f, true);
+                ++m_passTexSubmits;
             }
         }
         if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
@@ -518,16 +612,9 @@ namespace stt::skse
                 return;
             }
             if (auto* mat = shaderProp->material) {
+                // Enumerate ONLY already-bound material textures (never call BSTextureSet::SetTexture,
+                // which invokes BSShaderManager::GetTexture(a_demand=true) and can stall UI event dispatch).
                 if (auto* lmat = skyrim_cast<RE::BSLightingShaderMaterialBase*>(mat)) {
-                    if (auto* ts = lmat->textureSet.get()) {
-                        for (int slot = 0; slot < static_cast<int>(RE::BSTextureSet::Texture::kTotal); ++slot) {
-                            RE::NiPointer<RE::NiSourceTexture> tex;
-                            ts->SetTexture(static_cast<RE::BSTextureSet::Texture>(slot), tex);
-                            if (tex) {
-                                recordSource(tex.get());
-                            }
-                        }
-                    }
                     recordSource(lmat->diffuseTexture.get());
                     recordSource(lmat->normalTexture.get());
                     recordSource(lmat->rimSoftLightingTexture.get());

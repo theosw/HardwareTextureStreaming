@@ -26,6 +26,9 @@ namespace stt
         m_buffer.Reset();
         m_freeRanges.clear();
         m_deferredFrees.clear();
+        m_softCapTiles = 0;
+        m_lastReclaimFrame = 0;
+        m_growCooldownUntilFrame = 0;
         m_poolTiles = 0;
         m_liveTiles = 0;
         m_pendingFreeTiles = 0;
@@ -50,17 +53,24 @@ namespace stt
 
     bool TilePool::Grow(std::uint32_t minExtraTiles)
     {
-        if (m_poolTiles >= m_budgetTiles) {
+        const std::uint32_t effBudget = EffectiveBudgetTiles();
+        if (m_poolTiles >= effBudget) {
             return false;
         }
         // Grow in whole chunks so the pool size (and VRAM commitment) moves in predictable steps.
         const std::uint32_t chunksNeeded = (minExtraTiles + m_chunkTiles - 1u) / m_chunkTiles;
-        const std::uint32_t newTiles = std::min(m_budgetTiles, m_poolTiles + std::max(1u, chunksNeeded) * m_chunkTiles);
+        const std::uint32_t newTiles = std::min(effBudget, m_poolTiles + std::max(1u, chunksNeeded) * m_chunkTiles);
         if (newTiles <= m_poolTiles || !ResizeBuffer(newTiles)) {
-            // Do not permanently overwrite m_budgetTiles on a transient ResizeTilePool failure
-            // so future retries can recover once VRAM pressure subsides.
+            // Apply a temporary soft cap at the committed pool size so AvailableTiles() and
+            // eviction logic reflect real allocatable capacity instead of phantom uncommitted budget.
+            // Cleared automatically after 120 frames so recovery can retry once VRAM pressure eases.
+            if (m_poolTiles > 0) {
+                m_softCapTiles = m_poolTiles;
+                m_growCooldownUntilFrame = m_lastReclaimFrame + 120ull;
+            }
             return false;
         }
+        m_softCapTiles = 0;
         InsertAndCoalesce(m_poolTiles, newTiles - m_poolTiles);
         m_poolTiles = newTiles;
         return true;
@@ -85,10 +95,25 @@ namespace stt
         }
     }
 
+    std::uint32_t TilePool::EffectiveBudgetTiles() const noexcept
+    {
+        return (m_softCapTiles > 0u && m_softCapTiles < m_budgetTiles) ? m_softCapTiles : m_budgetTiles;
+    }
+
     std::uint32_t TilePool::AvailableTiles() const noexcept
     {
         const std::uint32_t used = m_liveTiles + m_pendingFreeTiles;
-        return used < m_budgetTiles ? (m_budgetTiles - used) : 0;
+        const std::uint32_t effBudget = EffectiveBudgetTiles();
+        return used < effBudget ? (effBudget - used) : 0;
+    }
+
+    std::uint32_t TilePool::CommittedFreeTiles() const noexcept
+    {
+        std::uint32_t total = 0;
+        for (const auto& r : m_freeRanges) {
+            total += r.count;
+        }
+        return total;
     }
 
     std::optional<TileAllocation> TilePool::Allocate(std::uint32_t tileCount)
@@ -288,6 +313,10 @@ namespace stt
 
     std::uint32_t TilePool::Reclaim(std::uint64_t currentFrame)
     {
+        m_lastReclaimFrame = currentFrame;
+        if (m_softCapTiles > 0u && currentFrame >= m_growCooldownUntilFrame) {
+            m_softCapTiles = 0;
+        }
         std::uint32_t reclaimed = 0;
         while (!m_deferredFrees.empty() && m_deferredFrees.front().freeAfterFrame <= currentFrame) {
             auto item = std::move(m_deferredFrees.front());
@@ -339,7 +368,7 @@ namespace stt
     TilePoolStats TilePool::GetStats() const noexcept
     {
         TilePoolStats s{};
-        s.budgetTiles = m_budgetTiles;
+        s.budgetTiles = EffectiveBudgetTiles();
         s.allocatedPoolTiles = m_poolTiles;
         s.liveTiles = m_liveTiles;
         s.pendingFreeTiles = m_pendingFreeTiles;

@@ -11,11 +11,11 @@
 
 namespace stt::skse
 {
-    // Main-thread snapshot of a live 3D loadscreen texture (opaque lookup key + path) so the
-    // loading render thread can pin it without ever touching Skyrim's UI/menu objects off-thread.
+    // Main-thread snapshot of a live 3D loadscreen texture (owning ComPtr + path) so the
+    // loading render thread can pin it without touching Skyrim's UI/menu objects or risking address reuse.
     struct LoadScreenTextureRef
     {
-        ID3D11Texture2D* texture = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         std::string ddsPath;
     };
 

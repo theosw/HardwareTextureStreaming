@@ -375,7 +375,7 @@ namespace stt
             bool noOverwrite = false,
             bool* outAnySpanMapped = nullptr);
         bool UnmapStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex);
-        bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip);
+        bool EvictEntryToMip(TiledTextureEntry& entry, std::uint32_t newTopMip, bool allowDuringLoading = false);
         bool EvictColdestForTiles(
             std::uint32_t neededTiles,
             std::uint64_t excludeEntryId,

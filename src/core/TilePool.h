@@ -100,6 +100,8 @@ namespace stt
         }
         [[nodiscard]] TilePoolStats GetStats() const noexcept;
         [[nodiscard]] std::uint32_t AvailableTiles() const noexcept;
+        [[nodiscard]] std::uint32_t CommittedFreeTiles() const noexcept;
+        [[nodiscard]] std::uint32_t EffectiveBudgetTiles() const noexcept;
 
     private:
         struct FreeRange
@@ -123,6 +125,9 @@ namespace stt
         ID3D11DeviceContext2* m_context = nullptr;
         Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
         std::uint32_t m_budgetTiles = 0;
+        std::uint32_t m_softCapTiles = 0; // Set to m_poolTiles after a ResizeTilePool failure until cooldown expires
+        std::uint64_t m_lastReclaimFrame = 0;
+        std::uint64_t m_growCooldownUntilFrame = 0;
         std::uint32_t m_chunkTiles = 1024; // 64 MiB default
         std::uint32_t m_poolTiles = 0;
         std::uint32_t m_liveTiles = 0;
