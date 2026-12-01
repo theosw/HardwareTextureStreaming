@@ -199,6 +199,12 @@ namespace stt
             return m_allowExistingTextureOps.load(std::memory_order_relaxed);
         }
 
+        // Narrower companion to SetAllowExistingTextureOps for LoadingMenu 3D loadscreen models:
+        // when AllowExistingTextureOps is false, allows urgent promotion/verification ONLY for
+        // textures pinned live on the current render frame (no evictions, no compaction, no
+        // touches to arbitrary world textures).
+        void SetAllowPinnedPromotionsOnly(bool allow) noexcept;
+
         [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
         [[nodiscard]] StreamerTelemetry GetTelemetry() const;
         [[nodiscard]] std::optional<float> GetTextureCurrentMinLod(ID3D11Texture2D* texture) const;
@@ -263,6 +269,7 @@ namespace stt
             std::uint32_t lastMip = 0;
             float priority = 0.0f;
             bool verifyHeaderOnly = false;
+            bool urgentPinned = false;
             std::uint32_t expectedWidth = 0;
             std::uint32_t expectedHeight = 0;
             std::uint32_t expectedMips = 0;
@@ -325,6 +332,7 @@ namespace stt
             float passMaxPriority = 0.0f;
             bool passPinnedFullRes = false;
             bool snapNextFade = false;
+            std::uint64_t pinnedLiveFrame = 0;
             bool seenThisPass = false;
             double lastNeededHighTime = 0.0;
             bool readInFlight = false;
@@ -376,10 +384,10 @@ namespace stt
 
         void ProcessDestroyedEntries();
         void DrainPendingInits();
-        void ApplyCompletedReads();
+        void ApplyCompletedReads(bool pinnedLiveOnly = false);
         void AdvanceMinLodFades(double deltaSeconds);
         void EvaluateEvictions();
-        void DispatchReadRequests();
+        void DispatchReadRequests(bool pinnedLiveOnly = false);
 
         void WorkerLoop();
         void AttachDestroySentinel(ID3D11Texture2D* tex, std::uint64_t entryId);
@@ -406,6 +414,7 @@ namespace stt
         std::atomic<bool> m_deferAllGpuInits{ false };
         std::atomic<bool> m_ioPaused{ false };
         std::atomic<bool> m_allowExistingTextureOps{ true };
+        std::atomic<bool> m_allowPinnedPromotionsOnly{ false };
         std::atomic<bool> m_loadBurstMode{ false };
         std::atomic<bool> m_snapFades{ false };
         std::atomic<std::uint32_t> m_renderThreadId{ 0 };

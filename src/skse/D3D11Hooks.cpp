@@ -42,7 +42,7 @@ namespace stt::skse
         std::vector<std::string> g_autoLoadScreenExclusions;
         constexpr double kPostLoadSettleSec = 0.10;
         double g_postLoadSettleRemainingSec = kPostLoadSettleSec;
-        double g_focusSettleRemainingSec = 0.0;
+        std::chrono::steady_clock::time_point g_focusSettleUntil{};
         bool g_wasScanningAllowed = false;
         bool g_wasForeground = true;
 
@@ -562,6 +562,34 @@ namespace stt::skse
 
             const bool onMainThread = (g_mainThreadId != 0 && tid == g_mainThreadId);
 
+            // Track foreground focus transitions using real wall-clock time on BOTH the main thread
+            // and the loading render thread. Previously g_focusSettleRemainingSec only decremented on
+            // the main thread with dt clamped to 0.25s, so alt-tabbing back and immediately loading a
+            // save left g_acceptTiledCreations=false for the entire loading screen, forcing thousands
+            // of world textures to allocate non-tiled and exhaust VRAM.
+            const bool isForeground = IsSkyrimForeground();
+            if (!isForeground) {
+                if (g_wasForeground) {
+                    logger::info("[D3D11Hooks] Window lost focus; pausing streaming/compaction until foreground settles");
+                    g_wasForeground = false;
+                    g_focusSettleUntil = now + std::chrono::milliseconds(3000);
+                }
+            } else {
+                if (!g_wasForeground) {
+                    logger::info("[D3D11Hooks] Window regained focus; holding streaming/compaction quiet for 3.0s");
+                    g_wasForeground = true;
+                    g_focusSettleUntil = now + std::chrono::milliseconds(3000);
+                } else if (onMainThread && rawDtSec > 0.5 && g_wasScanningAllowed) {
+                    // In-focus stalls (e.g. saves/menus) do not need the 3.0s Alt-Tab DWM cooldown.
+                    logger::info("[D3D11Hooks] Detected {:.2f}s frame stall; holding streaming quiet for 0.25s", rawDtSec);
+                    const auto stallUntil = now + std::chrono::milliseconds(250);
+                    if (stallUntil > g_focusSettleUntil) {
+                        g_focusSettleUntil = stallUntil;
+                    }
+                }
+            }
+            const bool focusSettled = (now >= g_focusSettleUntil);
+
             // SceneScanner, BSResource workers, and existing-texture streaming ops (SetResourceMinLOD,
             // evictions, promotions, tile-pool compaction/ResizeTilePool) ONLY run on Skyrim's Main Thread
             // after loading/menu AND Alt-Tab focus transitions have settled—giving WDDM/DWM/Streamline/DLSS-G
@@ -569,10 +597,17 @@ namespace stt::skse
             if (!onMainThread) {
                 g_loadingRenderThreadId.store(tid, std::memory_order_relaxed);
                 g_loadingRenderThreadActive.store(true, std::memory_order_release);
+                // Keep tiled texture creation active during loading screens once any brief Alt-Tab
+                // DWM mode-switch settle has elapsed, even if the user alt-tabs out during a long load.
+                g_acceptTiledCreations.store(focusSettled, std::memory_order_release);
                 g_manager.SetAllowExistingTextureOps(false);
                 g_manager.SetIoPaused(true);
                 g_manager.SetLoadBurstMode(false);
                 g_manager.SetSnapFades(false);
+                const bool hasLoadScreenModel =
+                    !g_config.compatibilityProbeOnly && focusSettled &&
+                    g_scanner.ScanLoadScreenModel(g_manager);
+                g_manager.SetAllowPinnedPromotionsOnly(hasLoadScreenModel);
                 g_postLoadSettleRemainingSec = kPostLoadSettleSec;
                 g_scannerResetRequested.store(true, std::memory_order_release);
                 g_wasScanningAllowed = false;
@@ -582,39 +617,25 @@ namespace stt::skse
                     g_scanner.Reset();
                 }
 
-                const bool isForeground = IsSkyrimForeground();
-                if (!isForeground) {
-                    if (g_wasForeground) {
-                        logger::info("[D3D11Hooks] Window lost focus; pausing streaming/compaction until foreground settles");
-                        g_wasForeground = false;
-                    }
-                    g_focusSettleRemainingSec = 3.0;
-                } else {
-                    if (!g_wasForeground) {
-                        logger::info("[D3D11Hooks] Window regained focus; holding streaming/compaction quiet for 3.0s");
-                        g_wasForeground = true;
-                        g_focusSettleRemainingSec = 3.0;
-                    } else if (rawDtSec > 0.5 && g_wasScanningAllowed) {
-                        // In-focus stalls (e.g. saves/menus) do not need the 3.0s Alt-Tab DWM cooldown.
-                        logger::info("[D3D11Hooks] Detected {:.2f}s frame stall; holding streaming quiet for 0.25s", rawDtSec);
-                        g_focusSettleRemainingSec = std::max(g_focusSettleRemainingSec, 0.25);
-                    }
-                }
-
-                // H4: Also decline new tiled creations (falling back to normal textures) while unfocused or
-                // during the Alt-Tab focus-return cooldown so DrainPendingInits/ResizeTilePool stay quiet.
-                g_acceptTiledCreations.store(
-                    isForeground && g_focusSettleRemainingSec <= 0.0,
-                    std::memory_order_release);
-
                 const bool inTransition = IsLoadingOrMenuTransition();
                 const bool faderOpen = !inTransition && IsFaderMenuOpen();
+
+                // H4: Decline new tiled creations during unfocused gameplay or brief Alt-Tab settle;
+                // during LoadingMenu/MainMenu transitions, allow tiled creation once focusSettled.
+                g_acceptTiledCreations.store(
+                    inTransition ? focusSettled : (isForeground && focusSettled),
+                    std::memory_order_release);
+
                 g_previewMenuOpen.store(!inTransition && Is3DPreviewMenuOpen(), std::memory_order_relaxed);
                 if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
                     g_manager.SetLoadBurstMode(false);
                     g_manager.SetSnapFades(false);
+                    const bool hasLoadScreenModel =
+                        !g_config.compatibilityProbeOnly && inTransition && focusSettled &&
+                        g_scanner.ScanLoadScreenModel(g_manager);
+                    g_manager.SetAllowPinnedPromotionsOnly(hasLoadScreenModel);
                     if (inTransition) {
                         g_postLoadSettleRemainingSec = kPostLoadSettleSec;
                         if (g_wasScanningAllowed) {
@@ -625,12 +646,13 @@ namespace stt::skse
                 } else if (g_postLoadSettleRemainingSec > 0.0) {
                     g_postLoadSettleRemainingSec = std::max(0.0, g_postLoadSettleRemainingSec - dtSec);
                     g_manager.SetAllowExistingTextureOps(false);
+                    g_manager.SetAllowPinnedPromotionsOnly(false);
                     g_manager.SetIoPaused(true);
                     g_manager.SetLoadBurstMode(false);
                     g_manager.SetSnapFades(false);
-                } else if (g_focusSettleRemainingSec > 0.0) {
-                    g_focusSettleRemainingSec = std::max(0.0, g_focusSettleRemainingSec - dtSec);
+                } else if (!focusSettled) {
                     g_manager.SetAllowExistingTextureOps(false);
+                    g_manager.SetAllowPinnedPromotionsOnly(false);
                     g_manager.SetIoPaused(true);
                     g_manager.SetLoadBurstMode(false);
                     g_manager.SetSnapFades(false);
@@ -640,6 +662,7 @@ namespace stt::skse
                         g_wasScanningAllowed = true;
                     }
                     g_manager.SetAllowExistingTextureOps(true);
+                    g_manager.SetAllowPinnedPromotionsOnly(false);
                     g_manager.SetIoPaused(false);
                     g_manager.SetSnapFades(faderOpen);
                     PollDebugHotkeys();

@@ -1315,4 +1315,62 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         manager.Shutdown();
     }
+
+    // Part C: LoadingMenu pinned-only promotion mode promotes MistMenu 3D loadscreen model textures
+    // even while SetAllowExistingTextureOps(false) and SetIoPaused(true), without touching world textures.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.fadeDurationMs = 500.0f;
+        cfg.vramReserveMB = 0;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, reader));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(false);
+        manager.SetIoPaused(true);
+        manager.SetAllowPinnedPromotionsOnly(true);
+
+        ComPtr<ID3D11Texture2D> loadScreenTex;
+        ComPtr<ID3D11Texture2D> worldTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &loadScreenTex,
+            "textures\\actors\\dragon\\alduin.dds", &*parsedHdr, /*forceInitialFullRes=*/false));
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &worldTex,
+            "textures\\architecture\\whiterun\\wrstone01.dds", &*parsedHdr, /*forceInitialFullRes=*/false));
+        REQUIRE(manager.GetTextureMappedTopMip(loadScreenTex.Get()) == 2u);
+        REQUIRE(manager.GetTextureMappedTopMip(worldTex.Get()) == 2u);
+
+        // Non-pinned world demand must remain paused during LoadingMenu.
+        manager.RecordDemand(worldTex.Get(), 4096.0f, 500.0f, /*pinnedFullRes=*/false);
+
+        // Simulate ScanLoadScreenModel pinning loadScreenTex on each loading-screen frame.
+        for (int i = 0; i < 40 && manager.GetTextureMappedTopMip(loadScreenTex.Get()) != 0u; ++i) {
+            manager.RecordDemand(loadScreenTex.Get(), 16384.0f, 1e7f, /*pinnedFullRes=*/true);
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(manager.GetTextureMappedTopMip(loadScreenTex.Get()) == 0u);
+        REQUIRE(manager.GetTextureCurrentMinLod(loadScreenTex.Get()) == 0.0f);
+        REQUIRE(manager.GetTextureMappedTopMip(worldTex.Get()) == 2u);
+
+        loadScreenTex.Reset();
+        worldTex.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
 }

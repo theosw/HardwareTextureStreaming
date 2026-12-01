@@ -1016,6 +1016,7 @@ namespace stt
         if (pinnedFullRes) {
             entry.passPinnedFullRes = true;
             entry.snapNextFade = true;
+            entry.pinnedLiveFrame = m_frameIndex + 1;
         }
         if (requiredPixels > entry.passMaxRequiredPx) {
             entry.passMaxRequiredPx = requiredPixels;
@@ -1287,7 +1288,7 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::ApplyCompletedReads()
+    void TiledTextureManager::ApplyCompletedReads(bool pinnedLiveOnly)
     {
         std::deque<CompletedRead> ready;
         {
@@ -1298,11 +1299,11 @@ namespace stt
             return;
         }
 
-        const double effectiveUploadMB = m_loadBurstMode.load(std::memory_order_relaxed)
+        const double effectiveUploadMB = (m_loadBurstMode.load(std::memory_order_relaxed) || pinnedLiveOnly)
             ? std::max(m_config.uploadBudgetMBPerFrame, 24.0)
             : m_config.uploadBudgetMBPerFrame;
         const auto budgetBytes = static_cast<std::uint64_t>(effectiveUploadMB * 1024.0 * 1024.0);
-        const bool snapAllFades = m_snapFades.load(std::memory_order_relaxed);
+        const bool snapAllFades = m_snapFades.load(std::memory_order_relaxed) || pinnedLiveOnly;
         std::uint64_t uploadedBytes = 0;
         std::deque<CompletedRead> deferred;
 
@@ -1319,6 +1320,10 @@ namespace stt
             }
             if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu) {
                 e.readInFlight = false;
+                continue;
+            }
+            if (pinnedLiveOnly && e.pinnedLiveFrame < m_frameIndex) {
+                deferred.push_back(std::move(item));
                 continue;
             }
 
@@ -1396,7 +1401,7 @@ namespace stt
                 const std::uint32_t mipTiles = tiling.WidthInTiles * tiling.HeightInTiles * std::max<UINT>(1u, tiling.DepthInTiles);
 
                 auto alloc = m_tilePool.Allocate(mipTiles);
-                if (!alloc) {
+                if (!alloc && !pinnedLiveOnly) {
                     // Only evict additional cold textures if pending GPU-fenced frees don't already cover mipTiles.
                     if (m_tilePool.GetStats().pendingFreeTiles < mipTiles) {
                         if (EvictColdestForTiles(mipTiles, e.id)) {
@@ -2094,19 +2099,28 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::DispatchReadRequests()
+    void TiledTextureManager::DispatchReadRequests(bool pinnedLiveOnly)
     {
-        if (!m_reader || m_config.compatibilityProbeOnly || m_ioPaused.load(std::memory_order_acquire)) {
+        if (!m_reader || m_config.compatibilityProbeOnly ||
+            (!pinnedLiveOnly && m_ioPaused.load(std::memory_order_acquire))) {
             return;
         }
 
         std::vector<ReadRequest> toQueue;
+        std::vector<std::uint64_t> urgentUpgradeIds;
         {
             std::scoped_lock lk(m_entriesMutex);
             for (auto& [id, entryPtr] : m_entries) {
                 auto& e = *entryPtr;
                 if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu) {
                     continue;
+                }
+                if (pinnedLiveOnly && e.pinnedLiveFrame < m_frameIndex) {
+                    continue;
+                }
+                if (pinnedLiveOnly &&
+                    ((e.ddsVerifyRequested && !e.ddsVerified && !e.ddsVerifyFailed) || e.readInFlight)) {
+                    urgentUpgradeIds.push_back(e.id);
                 }
 
                 // 1. Queue one-time DDS header verification for newly bound paths so eviction becomes safe,
@@ -2120,7 +2134,8 @@ namespace stt
                     req.pathGeneration = e.pathGeneration;
                     req.ddsPath = e.ddsPath;
                     req.verifyHeaderOnly = true;
-                    req.priority = 1.0f;
+                    req.urgentPinned = pinnedLiveOnly;
+                    req.priority = pinnedLiveOnly ? 1e9f : 1.0f;
                     req.expectedWidth = e.width;
                     req.expectedHeight = e.height;
                     req.expectedMips = e.mipLevels;
@@ -2156,24 +2171,46 @@ namespace stt
                     req.ddsHeader = e.ddsHeader;
                     req.firstMip = e.targetMip;
                     req.lastMip = e.mappedTopMip - 1u;
-                    req.priority = e.passMaxPriority + static_cast<float>(e.mappedTopMip - e.targetMip) * 200.0f;
+                    req.priority = pinnedLiveOnly
+                        ? 1e9f
+                        : (e.passMaxPriority + static_cast<float>(e.mappedTopMip - e.targetMip) * 200.0f);
                     req.verifyHeaderOnly = false;
+                    req.urgentPinned = pinnedLiveOnly;
                     toQueue.push_back(std::move(req));
                 }
             }
         }
 
-        if (toQueue.empty()) {
+        if (toQueue.empty() && urgentUpgradeIds.empty()) {
             return;
         }
 
+        bool wakeWorker = !toQueue.empty();
         {
             std::scoped_lock lk(m_workerMutex);
             for (auto& r : toQueue) {
                 m_readQueue.push_back(std::move(r));
             }
+            if (!urgentUpgradeIds.empty()) {
+                for (auto& queued : m_readQueue) {
+                    if (!queued.urgentPinned &&
+                        std::find(urgentUpgradeIds.begin(), urgentUpgradeIds.end(), queued.entryId) != urgentUpgradeIds.end()) {
+                        queued.urgentPinned = true;
+                        queued.priority = 1e9f;
+                        wakeWorker = true;
+                    }
+                }
+            }
+            if (!wakeWorker) {
+                return;
+            }
             // Keep highest-priority promotion reads at the back (pop_back = highest priority).
+            // Urgent pinned loadscreen requests always sit at the very back so WorkerLoop can service
+            // them even while regular world I/O is paused during LoadingMenu.
             std::sort(m_readQueue.begin(), m_readQueue.end(), [](const ReadRequest& a, const ReadRequest& b) {
+                if (a.urgentPinned != b.urgentPinned) {
+                    return !a.urgentPinned && b.urgentPinned;
+                }
                 if (a.verifyHeaderOnly != b.verifyHeaderOnly) {
                     return a.verifyHeaderOnly; // Promotions pop before background verifications
                 }
@@ -2192,6 +2229,15 @@ namespace stt
         }
     }
 
+    void TiledTextureManager::SetAllowPinnedPromotionsOnly(bool allow) noexcept
+    {
+        const bool prev = m_allowPinnedPromotionsOnly.exchange(allow, std::memory_order_acq_rel);
+        if (!prev && allow) {
+            std::scoped_lock lk(m_workerMutex);
+            m_workerCv.notify_all();
+        }
+    }
+
     void TiledTextureManager::WorkerLoop()
     {
         while (!m_shutdown.load(std::memory_order_acquire)) {
@@ -2199,8 +2245,17 @@ namespace stt
             {
                 std::unique_lock lk(m_workerMutex);
                 m_workerCv.wait(lk, [this] {
-                    return m_shutdown.load(std::memory_order_acquire) ||
-                           (!m_ioPaused.load(std::memory_order_acquire) && !m_readQueue.empty());
+                    if (m_shutdown.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    if (m_readQueue.empty()) {
+                        return false;
+                    }
+                    if (!m_ioPaused.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    return m_allowPinnedPromotionsOnly.load(std::memory_order_acquire) &&
+                           m_readQueue.back().urgentPinned;
                 });
                 if (m_shutdown.load(std::memory_order_acquire)) {
                     break;
@@ -2288,12 +2343,17 @@ namespace stt
 
         // Only touch existing raw ID3D11Texture2D pointers (SetResourceMinLOD, UpdateTileMappings,
         // UpdateSubresource) when no other thread is concurrently unloading cells and releasing textures.
+        // During LoadingMenu, allowPinnedOnly narrowly promotes ONLY textures pinned live on THIS frame
+        // (e.g. MistMenu::loadScreenModel) without evicting, compacting, or touching world textures.
         if (m_allowExistingTextureOps.load(std::memory_order_acquire)) {
-            ApplyCompletedReads();
+            ApplyCompletedReads(/*pinnedLiveOnly=*/false);
             AdvanceMinLodFades(clampedDt);
             EvaluateEvictions();
             CompactTilePool();
-            DispatchReadRequests();
+            DispatchReadRequests(/*pinnedLiveOnly=*/false);
+        } else if (m_allowPinnedPromotionsOnly.load(std::memory_order_acquire)) {
+            ApplyCompletedReads(/*pinnedLiveOnly=*/true);
+            DispatchReadRequests(/*pinnedLiveOnly=*/true);
         }
 
         IssueGpuFenceIfNeeded();

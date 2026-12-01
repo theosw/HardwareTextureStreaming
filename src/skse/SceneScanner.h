@@ -21,6 +21,10 @@ namespace stt::skse
         // Performs up to config.sceneScanBudgetMs milliseconds of scene-graph scanning.
         void Step(TiledTextureManager& manager);
 
+        // Walks RE::MistMenu::loadScreenModel during LoadingMenu and pins its textures to full-res
+        // on the active render thread. Returns true if any loadscreen model textures were submitted.
+        bool ScanLoadScreenModel(TiledTextureManager& manager);
+
         // Resets in-progress traversal (e.g. on game load / cell transition).
         void Reset();
 

@@ -465,6 +465,68 @@ namespace stt::skse
         }
     }
 
+    bool SceneScanner::ScanLoadScreenModel(TiledTextureManager& manager)
+    {
+        if (!m_config.pin3DPreviewsFullRes) {
+            return false;
+        }
+
+        auto* ui = RE::UI::GetSingleton();
+        if (!ui || (!ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) && !ui->IsMenuOpen(RE::MistMenu::MENU_NAME))) {
+            return false;
+        }
+
+        auto mistMenu = ui->GetMenu<RE::MistMenu>(RE::MistMenu::MENU_NAME);
+        if (!mistMenu || !mistMenu->OnStack()) {
+            return false;
+        }
+
+        const auto& rd = mistMenu->GetRuntimeData();
+        std::vector<RE::NiAVObject*> localStack;
+        if (rd.loadScreenModel) {
+            localStack.push_back(rd.loadScreenModel.get());
+        }
+
+        DemandEstimate loadDemand{};
+        loadDemand.requiredPixels = 16384.0f;
+        loadDemand.priority = 1e7f;
+        loadDemand.inFront = true;
+
+        std::uint32_t submitted = 0;
+        if (rd.logoShaderProperty) {
+            GatherShaderPropertyTextures(rd.logoShaderProperty, loadDemand, manager, true, submitted);
+        }
+
+        if (!localStack.empty()) {
+            std::unordered_set<const RE::NiAVObject*> visited;
+            while (!localStack.empty()) {
+                RE::NiAVObject* obj = localStack.back();
+                localStack.pop_back();
+                if (!obj || !visited.insert(obj).second) {
+                    continue;
+                }
+                if (auto* geom = obj->AsGeometry()) {
+                    const auto& grd = geom->GetGeometryRuntimeData();
+                    GatherShaderPropertyTextures(grd.shaderProperty.get(), loadDemand, manager, true, submitted);
+                    if (auto* multi = geom->AsMultiIndexTriShape()) {
+                        const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+                        if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
+                            GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), loadDemand, manager, true, submitted);
+                        }
+                    }
+                } else if (auto* node = obj->AsNode()) {
+                    for (const auto& childPtr : node->GetChildren()) {
+                        if (auto* child = childPtr.get()) {
+                            localStack.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        return submitted > 0;
+    }
+
     float SceneScanner::GetOrComputeTexelFactor(RE::BSGeometry* geom)
     {
         if (!geom) {
