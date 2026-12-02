@@ -825,7 +825,8 @@ namespace stt::skse
                     inTransition ? focusSettled : (isForeground && focusSettled),
                     std::memory_order_release);
 
-                g_previewMenuOpen.store(!inTransition && Is3DPreviewMenuOpen(), std::memory_order_relaxed);
+                const bool previewMenuOpen = !inTransition && Is3DPreviewMenuOpen();
+                g_previewMenuOpen.store(previewMenuOpen, std::memory_order_relaxed);
                 if (g_config.compatibilityProbeOnly || inTransition || !isForeground) {
                     g_manager.SetAllowExistingTextureOps(false);
                     g_manager.SetIoPaused(true);
@@ -869,7 +870,7 @@ namespace stt::skse
                     g_manager.SetIoPaused(false);
                     g_manager.SetSnapFades(faderOpen);
                     PollDebugHotkeys();
-                    g_scanner.Step(g_manager);
+                    g_scanner.Step(g_manager, previewMenuOpen);
                     g_manager.SetLoadBurstMode(faderOpen || g_scanner.IsInPostResetBurst());
                 }
             }

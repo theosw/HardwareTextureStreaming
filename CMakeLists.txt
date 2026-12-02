@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     HardwareTextureStreaming
-    VERSION 0.1.4
+    VERSION 0.1.5
     LANGUAGES C CXX
 )
 
@@ -32,6 +32,7 @@ add_library(HardwareTextureStreamingCore STATIC
     src/core/DDSParser.cpp
     src/core/DDSReader.h
     src/core/DDSReader.cpp
+    src/core/FastPtrTable.h
     src/core/GpuMemory.h
     src/core/LoadPathCache.h
     src/core/LoadPathCache.cpp

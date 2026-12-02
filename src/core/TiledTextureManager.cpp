@@ -994,28 +994,16 @@ namespace stt
         return true;
     }
 
-    void TiledTextureManager::BindTexturePath(ID3D11Texture2D* texture, std::string_view rawDdsPath)
+    void TiledTextureManager::BindTexturePathLocked(TiledTextureEntry& entry, std::string_view rawDdsPath)
     {
-        if (!texture || rawDdsPath.empty()) {
-            return;
-        }
-        std::scoped_lock lk(m_entriesMutex);
-        const auto it = m_ptrToId.find(texture);
-        if (it == m_ptrToId.end()) {
-            return;
-        }
-        auto entryIt = m_entries.find(it->second);
-        if (entryIt == m_entries.end()) {
-            return;
-        }
-        auto& entry = *entryIt->second;
-        if (entry.releasedByOwner || entry.destroyed.load(std::memory_order_acquire)) {
+        if (rawDdsPath.empty() || entry.releasedByOwner || entry.destroyed.load(std::memory_order_acquire)) {
             return;
         }
         std::string normPath = NormalizeTexturePath(rawDdsPath);
         if (normPath.empty()) {
             return;
         }
+        entry.pathBoundByScene = true;
         if (!entry.ddsPath.empty()) {
             if (entry.ddsPath == normPath) {
                 return;
@@ -1054,13 +1042,9 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::RecordDemand(
-        ID3D11Texture2D* texture,
-        float requiredPixels,
-        float priority,
-        bool pinnedFullRes)
+    void TiledTextureManager::BindTexturePath(ID3D11Texture2D* texture, std::string_view rawDdsPath)
     {
-        if (!texture) {
+        if (!texture || rawDdsPath.empty()) {
             return;
         }
         std::scoped_lock lk(m_entriesMutex);
@@ -1072,7 +1056,16 @@ namespace stt
         if (entryIt == m_entries.end()) {
             return;
         }
-        auto& entry = *entryIt->second;
+        BindTexturePathLocked(*entryIt->second, rawDdsPath);
+    }
+
+    void TiledTextureManager::RecordDemandLocked(
+        TiledTextureEntry& entry,
+        float requiredPixels,
+        float priority,
+        bool pinnedFullRes,
+        bool streamingActive)
+    {
         entry.seenThisPass = true;
         if (pinnedFullRes) {
             entry.passPinnedFullRes = true;
@@ -1091,8 +1084,7 @@ namespace stt
         // the first promotion read). Evictions still only occur after complete passes + evictDelay.
         if (entry.initializedOnGpu &&
             !entry.destroyed.load(std::memory_order_acquire) &&
-            !m_config.compatibilityProbeOnly &&
-            m_streamingEnabled.load(std::memory_order_relaxed)) {
+            streamingActive) {
             std::uint32_t desired = entry.minAllowedMip;
             if (!entry.excluded && !entry.passPinnedFullRes) {
                 const std::uint32_t maxDim = std::max(entry.width, entry.height);
@@ -1113,16 +1105,71 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::EndSceneScanPass(ScanPassSummary* outSummary)
+    void TiledTextureManager::RecordDemand(
+        ID3D11Texture2D* texture,
+        float requiredPixels,
+        float priority,
+        bool pinnedFullRes)
+    {
+        if (!texture) {
+            return;
+        }
+        std::scoped_lock lk(m_entriesMutex);
+        const auto it = m_ptrToId.find(texture);
+        if (it == m_ptrToId.end()) {
+            return;
+        }
+        auto entryIt = m_entries.find(it->second);
+        if (entryIt == m_entries.end()) {
+            return;
+        }
+        const bool streamingActive =
+            !m_config.compatibilityProbeOnly && m_streamingEnabled.load(std::memory_order_relaxed);
+        RecordDemandLocked(*entryIt->second, requiredPixels, priority, pinnedFullRes, streamingActive);
+    }
+
+    void TiledTextureManager::SubmitDemandBatch(std::span<const DemandBatchItem> items)
+    {
+        if (items.empty()) {
+            return;
+        }
+        std::scoped_lock lk(m_entriesMutex);
+        const bool streamingActive =
+            !m_config.compatibilityProbeOnly && m_streamingEnabled.load(std::memory_order_relaxed);
+        for (const auto& item : items) {
+            if (!item.texture) {
+                continue;
+            }
+            auto* tex2d = static_cast<ID3D11Texture2D*>(item.texture);
+            const auto it = m_ptrToId.find(tex2d);
+            if (it == m_ptrToId.end()) {
+                continue;
+            }
+            auto entryIt = m_entries.find(it->second);
+            if (entryIt == m_entries.end()) {
+                continue;
+            }
+            auto& entry = *entryIt->second;
+            if (!item.rawDdsPath.empty() && (!entry.pathBoundByScene || entry.ddsPath.empty())) {
+                BindTexturePathLocked(entry, item.rawDdsPath);
+            }
+            RecordDemandLocked(entry, item.requiredPixels, item.priority, item.pinnedFullRes, streamingActive);
+        }
+    }
+
+    void TiledTextureManager::EndSceneScanPass(ScanPassSummary* outSummary, double activePassDurationSec)
     {
         std::scoped_lock lk(m_entriesMutex);
-        if (m_lastPassEndElapsed > 0.0 && m_elapsedSeconds > m_lastPassEndElapsed) {
-            const double passDt = m_elapsedSeconds - m_lastPassEndElapsed;
-            if (passDt <= 20.0) {
-                m_lastPassDurationSec = (m_lastPassDurationSec > 0.0)
-                    ? (m_lastPassDurationSec * 0.5 + passDt * 0.5)
-                    : passDt;
-            }
+        double passDt = -1.0;
+        if (activePassDurationSec >= 0.0) {
+            passDt = activePassDurationSec;
+        } else if (m_lastPassEndElapsed > 0.0 && m_elapsedSeconds > m_lastPassEndElapsed) {
+            passDt = m_elapsedSeconds - m_lastPassEndElapsed;
+        }
+        if (passDt > 0.0 && passDt <= 20.0) {
+            m_lastPassDurationSec = (m_lastPassDurationSec > 0.0)
+                ? (m_lastPassDurationSec * 0.5 + passDt * 0.5)
+                : passDt;
         }
         m_lastPassEndElapsed = m_elapsedSeconds;
         const bool active = m_streamingEnabled.load(std::memory_order_relaxed) && !m_config.compatibilityProbeOnly;
@@ -1284,7 +1331,7 @@ namespace stt
         }
     }
 
-    void TiledTextureManager::DrainPendingInits()
+    bool TiledTextureManager::DrainPendingInits()
     {
         std::deque<PendingInit> local;
         {
@@ -1292,7 +1339,7 @@ namespace stt
             local.swap(m_pendingInits);
         }
         if (local.empty()) {
-            return;
+            return false;
         }
 
         std::deque<PendingInit> retryLater;
@@ -1383,6 +1430,7 @@ namespace stt
                 m_pendingInits.push_front(std::move(*it));
             }
         }
+        return true;
     }
 
     void TiledTextureManager::ApplyCompletedReads(bool pinnedLiveOnly)
@@ -2543,10 +2591,11 @@ namespace stt
         const std::uint64_t safeReclaimFrame =
             std::min(m_frameIndex, m_gpuCompletedFrame + kTileReclaimFenceFrames);
         m_tilePool.Reclaim(safeReclaimFrame);
-        DrainPendingInits();
-        // Catch any ephemeral texture whose owner already released it before DrainPendingInits finished
-        // so CompactTilePool cannot touch it later in the same tick.
-        ProcessDestroyedEntries();
+        if (DrainPendingInits()) {
+            // Catch any ephemeral texture whose owner already released it before DrainPendingInits finished
+            // so CompactTilePool cannot touch it later in the same tick.
+            ProcessDestroyedEntries();
+        }
 
         // Only touch existing raw ID3D11Texture2D pointers (SetResourceMinLOD, UpdateTileMappings,
         // UpdateSubresource) when no other thread is concurrently unloading cells and releasing textures.

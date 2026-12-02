@@ -3,6 +3,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <unordered_set>
 
 // CommonLibSSE-NG declares this virtual destructor but never defines it; our visitor subclass needs it.
 RE::BSShaderProperty::ForEachVisitor::~ForEachVisitor() = default;
@@ -34,17 +35,21 @@ namespace stt::skse
         bool SubmitSourceTexture(
             RE::NiSourceTexture* src,
             const DemandEstimate& demand,
-            TiledTextureManager& manager,
+            FlatDemandBatch& batch,
             bool pinnedFullRes)
         {
             if (!src || !src->rendererTexture || !src->rendererTexture->texture) {
                 return false;
             }
-            auto* tex2d = reinterpret_cast<ID3D11Texture2D*>(src->rendererTexture->texture);
-            if (!src->name.empty()) {
-                manager.BindTexturePath(tex2d, std::string_view(src->name.c_str(), src->name.size()));
-            }
-            manager.RecordDemand(tex2d, demand.requiredPixels, demand.priority, pinnedFullRes);
+            const std::string_view rawPath = src->name.empty()
+                ? std::string_view{}
+                : std::string_view(src->name.c_str(), src->name.size());
+            batch.Add(
+                src->rendererTexture->texture,
+                rawPath,
+                demand.requiredPixels,
+                demand.priority,
+                pinnedFullRes);
             return true;
         }
 
@@ -53,11 +58,11 @@ namespace stt::skse
         public:
             TextureGatherVisitor(
                 const DemandEstimate& demand,
-                TiledTextureManager& manager,
+                FlatDemandBatch& batch,
                 bool pinnedFullRes,
                 std::uint32_t& submitCount)
                 : m_demand(demand)
-                , m_manager(manager)
+                , m_batch(batch)
                 , m_pinned(pinnedFullRes)
                 , m_submitCount(submitCount)
             {
@@ -65,7 +70,7 @@ namespace stt::skse
 
             std::uint32_t Accept(RE::NiSourceTexture* a_texture) override
             {
-                if (SubmitSourceTexture(a_texture, m_demand, m_manager, m_pinned)) {
+                if (SubmitSourceTexture(a_texture, m_demand, m_batch, m_pinned)) {
                     ++m_submitCount;
                 }
                 return 1;
@@ -73,7 +78,7 @@ namespace stt::skse
 
         private:
             const DemandEstimate& m_demand;
-            TiledTextureManager& m_manager;
+            FlatDemandBatch& m_batch;
             bool m_pinned;
             std::uint32_t& m_submitCount;
         };
@@ -81,7 +86,7 @@ namespace stt::skse
         void GatherShaderPropertyTextures(
             RE::BSShaderProperty* shaderProp,
             const DemandEstimate& demand,
-            TiledTextureManager& manager,
+            FlatDemandBatch& batch,
             bool pinnedFullRes,
             std::uint32_t& submitCount)
         {
@@ -95,32 +100,42 @@ namespace stt::skse
                     auto* lmat = static_cast<RE::BSLightingShaderMaterialBase*>(mat);
                     RE::NiSourceTexture* textures[32]{};
                     lmat->GetTextures(textures);
-                    for (auto* tex : textures) {
-                        if (tex && SubmitSourceTexture(tex, demand, manager, pinnedFullRes)) {
+                    RE::NiSourceTexture* seen[16]{};
+                    std::size_t seenCount = 0u;
+                    auto submitUnique = [&](RE::NiSourceTexture* tex) {
+                        if (!tex) {
+                            return;
+                        }
+                        for (std::size_t i = 0u; i < seenCount; ++i) {
+                            if (seen[i] == tex) {
+                                return;
+                            }
+                        }
+                        if (seenCount < std::size(seen)) {
+                            seen[seenCount++] = tex;
+                        }
+                        if (SubmitSourceTexture(tex, demand, batch, pinnedFullRes)) {
                             ++submitCount;
                         }
+                    };
+                    for (auto* tex : textures) {
+                        if (tex) {
+                            submitUnique(tex);
+                        }
                     }
-                    // Also submit base lighting slots directly in case a custom/ENB material override omits any.
-                    if (auto* t = lmat->diffuseTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
-                        ++submitCount;
-                    }
-                    if (auto* t = lmat->normalTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
-                        ++submitCount;
-                    }
-                    if (auto* t = lmat->rimSoftLightingTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
-                        ++submitCount;
-                    }
-                    if (auto* t = lmat->specularBackLightingTexture.get(); t && SubmitSourceTexture(t, demand, manager, pinnedFullRes)) {
-                        ++submitCount;
-                    }
+                    // Also check base lighting slots directly in case a custom/ENB material override omits any.
+                    submitUnique(lmat->diffuseTexture.get());
+                    submitUnique(lmat->normalTexture.get());
+                    submitUnique(lmat->rimSoftLightingTexture.get());
+                    submitUnique(lmat->specularBackLightingTexture.get());
                     return;
                 }
                 if (type == RE::BSShaderMaterial::Type::kEffect) {
                     auto* emat = static_cast<RE::BSEffectShaderMaterial*>(mat);
-                    if (SubmitSourceTexture(emat->sourceTexture.get(), demand, manager, pinnedFullRes)) {
+                    if (SubmitSourceTexture(emat->sourceTexture.get(), demand, batch, pinnedFullRes)) {
                         ++submitCount;
                     }
-                    if (SubmitSourceTexture(emat->greyscaleTexture.get(), demand, manager, pinnedFullRes)) {
+                    if (SubmitSourceTexture(emat->greyscaleTexture.get(), demand, batch, pinnedFullRes)) {
                         ++submitCount;
                     }
                     return;
@@ -128,7 +143,7 @@ namespace stt::skse
             }
 
             // Fallback visitor for any other BSShaderProperty subclass.
-            TextureGatherVisitor visitor(demand, manager, pinnedFullRes, submitCount);
+            TextureGatherVisitor visitor(demand, batch, pinnedFullRes, submitCount);
             shaderProp->ForEachTexture(visitor);
         }
     }
@@ -136,8 +151,11 @@ namespace stt::skse
     void SceneScanner::Reset()
     {
         m_stack.clear();
-        m_visitedThisPass.clear();
+        m_visitedThisPass.Clear();
+        m_stepBatch.Clear();
+        m_idleThrottle.Reset();
         m_texelFactorCache.clear();
+        m_passStartTime = {};
         m_lastPassTotalNodes = 0;
         m_passNodes = 0;
         m_passGeoms = 0;
@@ -149,6 +167,7 @@ namespace stt::skse
         m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
+        m_passBatchFlushes = 0;
         m_diagLogPending = true;
         m_postResetBurst = true;
     }
@@ -232,7 +251,7 @@ namespace stt::skse
     void SceneScanner::BeginNewPass()
     {
         m_stack.clear();
-        m_visitedThisPass.clear();
+        m_visitedThisPass.Clear();
         m_passNodes = 0;
         m_passGeoms = 0;
         m_passZeroBounds = 0;
@@ -243,6 +262,7 @@ namespace stt::skse
         m_passSkinnedAnchorFixes = 0;
         m_passTexelHits = 0;
         m_passTexSubmits = 0;
+        m_passBatchFlushes = 0;
 
         auto* worldRoot = RE::Main::WorldRootNode();
         if (worldRoot) {
@@ -379,9 +399,17 @@ namespace stt::skse
         }
     }
 
-    void SceneScanner::ScanInventoryPreviews(TiledTextureManager& manager)
+    void SceneScanner::ScanInventoryPreviews(TiledTextureManager& manager, bool previewMenuOpen)
     {
         if (!m_config.pin3DPreviewsFullRes) {
+            return;
+        }
+
+        // Fast-path during open-world gameplay: skip allocating sets and acquiring ui3d->lock
+        // when no 3D preview menu is open and Inventory3DManager has no loaded preview models.
+        auto* inv3d = RE::Inventory3DManager::GetSingleton();
+        const bool hasInvModels = inv3d && !inv3d->GetRuntimeData().loadedModels.empty();
+        if (!previewMenuOpen && !hasInvModels) {
             return;
         }
 
@@ -404,7 +432,7 @@ namespace stt::skse
                     continue;
                 }
                 if (auto* geom = obj->AsGeometry()) {
-                    ProcessGeometry(geom, dummyCam, manager, true);
+                    ProcessGeometry(geom, dummyCam, true);
                 } else if (auto* node = obj->AsNode()) {
                     for (const auto& childPtr : node->GetChildren()) {
                         if (auto* child = childPtr.get()) {
@@ -415,7 +443,7 @@ namespace stt::skse
             }
         };
 
-        if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+        if (inv3d) {
             const auto& rd = inv3d->GetRuntimeData();
             for (const auto& model : rd.loadedModels) {
                 if (model.spModel) {
@@ -523,15 +551,22 @@ namespace stt::skse
                     }
                 }
             }
-            for (const auto& item : ui3dCaptured) {
-                if (!item.texture) {
-                    continue;
+            if (!ui3dCaptured.empty()) {
+                std::vector<DemandBatchItem> ui3dBatch;
+                ui3dBatch.reserve(ui3dCaptured.size());
+                for (const auto& item : ui3dCaptured) {
+                    if (!item.texture) {
+                        continue;
+                    }
+                    ui3dBatch.push_back(DemandBatchItem{
+                        item.texture.Get(),
+                        item.ddsPath,
+                        16384.0f,
+                        1e7f,
+                        true });
+                    ++m_passTexSubmits;
                 }
-                if (!item.ddsPath.empty()) {
-                    manager.BindTexturePath(item.texture.Get(), item.ddsPath);
-                }
-                manager.RecordDemand(item.texture.Get(), 16384.0f, 1e7f, true);
-                ++m_passTexSubmits;
+                manager.SubmitDemandBatch(ui3dBatch);
             }
         }
         if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
@@ -548,7 +583,7 @@ namespace stt::skse
                     bookDemand.requiredPixels = 16384.0f;
                     bookDemand.priority = 1e7f;
                     bookDemand.inFront = true;
-                    if (SubmitSourceTexture(brd.pageTexture, bookDemand, manager, true)) {
+                    if (SubmitSourceTexture(brd.pageTexture, bookDemand, m_stepBatch, true)) {
                         ++m_passTexSubmits;
                     }
                 }
@@ -759,25 +794,33 @@ namespace stt::skse
     void SceneScanner::GatherAndSubmitTextures(
         RE::BSGeometry* geom,
         const DemandEstimate& demand,
-        TiledTextureManager& manager,
         bool pinnedFullRes)
     {
         const auto& grd = geom->GetGeometryRuntimeData();
-        GatherShaderPropertyTextures(grd.shaderProperty.get(), demand, manager, pinnedFullRes, m_passTexSubmits);
+        GatherShaderPropertyTextures(grd.shaderProperty.get(), demand, m_stepBatch, pinnedFullRes, m_passTexSubmits);
 
         // Multi-index meshes (e.g. snow/moss/blended stone architecture) carry a second shader property.
         if (auto* multi = geom->AsMultiIndexTriShape()) {
             const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
             if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
-                GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), demand, manager, pinnedFullRes, m_passTexSubmits);
+                GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), demand, m_stepBatch, pinnedFullRes, m_passTexSubmits);
             }
         }
+    }
+
+    void SceneScanner::FlushStepBatch(TiledTextureManager& manager)
+    {
+        if (m_stepBatch.Empty()) {
+            return;
+        }
+        manager.SubmitDemandBatch(m_stepBatch.Items());
+        m_stepBatch.Clear();
+        ++m_passBatchFlushes;
     }
 
     void SceneScanner::ProcessGeometry(
         RE::BSGeometry* geom,
         const CameraView& camera,
-        TiledTextureManager& manager,
         bool pinnedFullRes)
     {
         if (!geom || geom->GetAppCulled()) {
@@ -967,91 +1010,133 @@ namespace stt::skse
             }
         }
 
-        GatherAndSubmitTextures(geom, demand, manager, pinnedFullRes);
+        GatherAndSubmitTextures(geom, demand, pinnedFullRes);
     }
 
-    void SceneScanner::Step(TiledTextureManager& manager)
+    void SceneScanner::Step(TiledTextureManager& manager, bool previewMenuOpen)
     {
         const auto start = std::chrono::steady_clock::now();
 
-        // Always pin active 3D inventory / crafting / barter preview models to Mip 0.
-        ScanInventoryPreviews(manager);
+        // Always pin active 3D inventory / crafting / barter / book preview models to Mip 0
+        // (fast-pathed to ~0 cost during open-world gameplay when no preview menu is open).
+        ScanInventoryPreviews(manager, previewMenuOpen);
 
         CameraView camera{};
         CameraDiagnostics camDiag{};
         if (!ReadActiveCamera(camera, m_diagLogPending ? &camDiag : nullptr)) {
-            m_lastStepMs = 0.0;
+            FlushStepBatch(manager);
+            m_lastStepMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
             return;
         }
 
+        const double nowSec = std::chrono::duration<double>(start.time_since_epoch()).count();
         if (m_stack.empty()) {
+            // Skip starting a redundant full scene-graph pass when the camera is stationary
+            // (wakes immediately on any movement/turn, and refreshes every 0.5s for walking NPCs).
+            if (!m_idleThrottle.ShouldStartPass(camera, nowSec, m_postResetBurst || m_diagLogPending)) {
+                FlushStepBatch(manager);
+                m_lastStepMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                return;
+            }
+            m_passStartTime = start;
             BeginNewPass();
             if (m_stack.empty()) {
-                m_lastStepMs = 0.0;
+                FlushStepBatch(manager);
+                m_lastStepMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
                 return;
             }
         }
 
         // First pass after a load/cell transition gets a 4.0 ms/frame burst (mostly hidden behind
         // Skyrim's post-load FaderMenu fade-in) so nearby textures sharpen before the fade clears.
-        // In very dense cities (>25k..45k nodes like Solitude), scale scan budget slightly (up to 1.0 ms)
-        // so full pass turnaround stays ~2-3s instead of 6-7s while keeping CPU overhead <1 ms/frame.
-        double adaptiveBudgetMs = m_config.sceneScanBudgetMs;
-        if (m_lastPassTotalNodes >= 45000u) {
-            adaptiveBudgetMs = std::max(adaptiveBudgetMs, 1.0);
-        } else if (m_lastPassTotalNodes >= 25000u) {
-            adaptiveBudgetMs = std::max(adaptiveBudgetMs, 0.75);
-        }
+        // Steady-state gameplay strictly respects SceneScanBudgetMs (default 0.50 ms/frame).
         const double stepBudgetMs = m_postResetBurst
-            ? std::max(adaptiveBudgetMs, 4.0)
-            : adaptiveBudgetMs;
+            ? std::max(m_config.sceneScanBudgetMs, 4.0)
+            : m_config.sceneScanBudgetMs;
         const auto budgetNs = static_cast<std::int64_t>(stepBudgetMs * 1'000'000.0);
         std::uint32_t visited = 0;
+        bool budgetExceeded = false;
 
-        while (!m_stack.empty()) {
+        while (!m_stack.empty() && !budgetExceeded) {
             auto obj = std::move(m_stack.back());
             m_stack.pop_back();
             if (!obj || obj->GetAppCulled()) {
                 continue;
             }
-            if (!m_visitedThisPass.insert(obj.get()).second) {
+            if (!m_visitedThisPass.Insert(obj.get())) {
                 continue;
             }
             ++m_passNodes;
 
             if (auto* geom = obj->AsGeometry()) {
-                ProcessGeometry(geom, camera, manager, false);
+                ProcessGeometry(geom, camera, false);
             } else if (auto* node = obj->AsNode()) {
                 // NiTObjectArray::size() counts occupied slots only; range-for iterates 0..capacity
                 // so null holes left by detached children never truncate live subtrees.
                 for (const auto& childPtr : node->GetChildren()) {
-                    if (auto* child = childPtr.get()) {
-                        if (child->GetAppCulled()) {
-                            continue;
+                    auto* child = childPtr.get();
+                    if (!child || child->GetAppCulled()) {
+                        continue;
+                    }
+                    // Process leaf BSGeometry children inline while parent 'obj' keeps them alive,
+                    // avoiding ~30k atomic NiPointer IncRef/DecRef ops per pass.
+                    if (auto* childGeom = child->AsGeometry()) {
+                        if (!budgetExceeded) {
+                            if (m_visitedThisPass.Insert(childGeom)) {
+                                ++m_passNodes;
+                                ProcessGeometry(childGeom, camera, false);
+                                ++visited;
+                                if ((visited & 31u) == 0u) {
+                                    const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - start).count();
+                                    if (elapsedNs >= budgetNs) {
+                                        budgetExceeded = true;
+                                    }
+                                }
+                            }
+                        } else if (!m_visitedThisPass.Contains(childGeom)) {
+                            // Budget hit mid-node: defer remaining sibling geometries safely to next frame.
+                            m_stack.emplace_back(childGeom);
                         }
-                        if (auto* childNode = child->AsNode(); childNode && childNode->GetChildren().size() == 0) {
-                            continue;
-                        }
+                        continue;
+                    }
+                    if (auto* childNode = child->AsNode(); childNode && childNode->GetChildren().size() == 0) {
+                        continue;
+                    }
+                    if (!m_visitedThisPass.Contains(child)) {
                         m_stack.emplace_back(child);
                     }
                 }
             }
 
             ++visited;
-            if ((visited & 31u) == 0) {
+            if (!budgetExceeded && (visited & 31u) == 0u) {
                 const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - start).count();
                 if (elapsedNs >= budgetNs) {
-                    break;
+                    budgetExceeded = true;
                 }
             }
         }
 
+        // Flush this frame slice's deduplicated texture hits under a single entries mutex acquisition.
+        FlushStepBatch(manager);
+
         if (m_stack.empty()) {
             m_postResetBurst = false;
             m_lastPassTotalNodes = m_passNodes;
+            const auto finishNow = std::chrono::steady_clock::now();
+            const double activePassSec = (m_passStartTime.time_since_epoch().count() != 0)
+                ? std::chrono::duration<double>(finishNow - m_passStartTime).count()
+                : -1.0;
+            const double finishSec = std::chrono::duration<double>(finishNow.time_since_epoch()).count();
+            m_idleThrottle.RecordPassCompleted(camera, finishSec);
+
             ScanPassSummary summary{};
-            manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr);
+            manager.EndSceneScanPass(m_diagLogPending ? &summary : nullptr, activePassSec);
             ++m_completedPasses;
             if ((m_completedPasses & 255u) == 0u) {
                 m_texelFactorCache.clear();
@@ -1061,7 +1146,7 @@ namespace stt::skse
                 logger::info(
                     "[SceneScanner] Pass #{} diag: pos=({:.0f},{:.0f},{:.0f}) fwd=({:.2f},{:.2f},{:.2f}) ray={} dotCol=({:.2f},{:.2f},{:.2f}) | "
                     "fTop={:.3f} fNear={:.2f} worldFOV={:.1f} -> vFov={:.1f}deg screen={:.0f}x{:.0f} | "
-                    "nodes={} geoms={} portalRoots={} interiorRefs={} instanced={} skinned={} (anchorFix={}) zeroBound={} texelHits={} submits={} | "
+                    "nodes={} geoms={} portalRoots={} interiorRefs={} instanced={} skinned={} (anchorFix={}) zeroBound={} texelHits={} submits={} flushes={} | "
                     "seen={}/{} (mip0={} mip1={} mip2={} mip3+={} pinned={} unseen={})",
                     m_completedPasses,
                     camera.position.x,
@@ -1090,6 +1175,7 @@ namespace stt::skse
                     m_passZeroBounds,
                     m_passTexelHits,
                     m_passTexSubmits,
+                    m_passBatchFlushes,
                     summary.seenTextures,
                     summary.totalActive,
                     summary.targetMip0,

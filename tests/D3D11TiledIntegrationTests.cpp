@@ -1738,4 +1738,68 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         manager.Shutdown();
     }
+
+    // Part G: Batched scene-scanner handoff (SubmitDemandBatch) binds late paths, rebinds
+    // mismatched load-captured paths once per texture lifetime, and propagates demand + pins.
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 64;
+        cfg.chunkSizeMB = 16;
+        cfg.minStreamDimension = 512;
+        cfg.minResidentDimension = 256;
+        cfg.enableCompaction = false;
+        cfg.workerThreads = 1;
+
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, nullptr));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+
+        // Texture 1: missed load-capture (empty path initially).
+        ComPtr<ID3D11Texture2D> lateTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &lateTex));
+        // Texture 2: load-captured with wrong path (fingerprint collision) -> must rebind on first batch.
+        ComPtr<ID3D11Texture2D> mismatchTex;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &texDesc, subresources.data(), &mismatchTex,
+            "textures\\wrong_collision.dds", &*parsedHdr));
+
+        int untrackedDummy = 0;
+        stt::FlatDemandBatch batch;
+        batch.Add(&untrackedDummy, "textures\\ignored.dds", 4096.0f, 100.0f, false);
+        batch.Add(lateTex.Get(), "DATA\\Textures/Architecture/LateWall.DDS", 2048.0f, 500.0f, false);
+        batch.Add(mismatchTex.Get(), "Textures\\Architecture\\TrueWall.dds", 4096.0f, 900.0f, true);
+
+        manager.SubmitDemandBatch(batch.Items());
+
+        const auto lateDiag = manager.GetTextureDiagInfo(lateTex.Get());
+        REQUIRE(lateDiag.has_value());
+        REQUIRE(lateDiag->ddsPath == "textures\\architecture\\latewall.dds");
+        REQUIRE(lateDiag->seenThisPass);
+        REQUIRE(lateDiag->passMaxRequiredPx == 2048.0f);
+
+        const auto misDiag = manager.GetTextureDiagInfo(mismatchTex.Get());
+        REQUIRE(misDiag.has_value());
+        REQUIRE(misDiag->ddsPath == "textures\\architecture\\truewall.dds");
+        REQUIRE_FALSE(misDiag->ddsVerified); // Rebind forced re-verification
+        REQUIRE(misDiag->targetMip == 0u);   // Pinned full-res lowered targetMip immediately
+
+        // Subsequent batch passes keep the bound path intact without re-normalizing.
+        stt::ScanPassSummary summary{};
+        manager.EndSceneScanPass(&summary, 0.25);
+        REQUIRE(summary.seenTextures == 2u);
+
+        lateTex.Reset();
+        mismatchTex.Reset();
+        context->ClearState();
+        context->Flush();
+        for (int i = 0; i < 40; ++i) {
+            manager.TickRenderThread(0.016);
+            context->Flush();
+            if (manager.GetTelemetry().trackedTextures == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        manager.Shutdown();
+    }
 }

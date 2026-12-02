@@ -523,12 +523,16 @@ namespace stt::skse
                 cfg.uploadBudgetMBPerFrame = static_cast<double>(uploadBudget);
                 changed = true;
             }
+            smf::TooltipOnHover("Maximum GPU mip upload traffic per frame during streaming promotions.");
 
             float scanBudget = static_cast<float>(cfg.sceneScanBudgetMs);
             if (smf::SliderFloat("Scene Scan Budget / Frame (ms)", &scanBudget, 0.10f, 2.0f, "%.2f ms")) {
                 cfg.sceneScanBudgetMs = static_cast<double>(scanBudget);
                 changed = true;
             }
+            smf::TooltipOnHover(
+                "Max main-thread CPU time per frame spent scanning scene geometry while moving (drops to ~0 ms when stationary).\n"
+                "Lower (0.20-0.35 ms) reduces CPU load in dense cities; higher (0.50-1.0 ms) finishes full passes faster when sprinting.");
 
             if (changed) {
                 ApplyRuntimeConfigLive(cfg);

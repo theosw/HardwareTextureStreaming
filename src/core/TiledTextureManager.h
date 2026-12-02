@@ -3,6 +3,7 @@
 #include "core/Config.h"
 #include "core/DDSParser.h"
 #include "core/DDSReader.h"
+#include "core/FastPtrTable.h"
 #include "core/TilePool.h"
 
 #include <d3d11_2.h>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -167,8 +169,13 @@ namespace stt
             float priority,
             bool pinnedFullRes = false);
 
+        // Batched scene-scanner handoff: binds authoritative paths (once per texture lifetime)
+        // and records demand for an entire frame slice under a single entries mutex acquisition.
+        void SubmitDemandBatch(std::span<const DemandBatchItem> items);
+
         // Marks completion of one full scene-scan pass so cold textures can age toward eviction.
-        void EndSceneScanPass(ScanPassSummary* outSummary = nullptr);
+        // activePassDurationSec (when >= 0) supplies the active scanning time excluding idle pauses.
+        void EndSceneScanPass(ScanPassSummary* outSummary = nullptr, double activePassDurationSec = -1.0);
 
         // Executes render-thread work once per frame (inside BSGraphics::Renderer::Begin or test loop):
         // - probes owner refcounts and processes destroyed textures safely on the render thread
@@ -331,6 +338,7 @@ namespace stt
 
             std::string ddsPath;
             std::uint32_t pathGeneration = 0;
+            bool pathBoundByScene = false;
             bool excluded = false;
             bool ddsVerifyRequested = false;
             bool ddsVerified = false;
@@ -396,8 +404,16 @@ namespace stt
         [[nodiscard]] VramSnapshot QueryLiveVram() const;
         void UpdateVramReserveState(bool forceQuery = false);
 
+        void BindTexturePathLocked(TiledTextureEntry& entry, std::string_view rawDdsPath);
+        void RecordDemandLocked(
+            TiledTextureEntry& entry,
+            float requiredPixels,
+            float priority,
+            bool pinnedFullRes,
+            bool streamingActive);
+
         void ProcessDestroyedEntries();
-        void DrainPendingInits();
+        bool DrainPendingInits();
         void ApplyCompletedReads(bool pinnedLiveOnly = false);
         void AdvanceMinLodFades(double deltaSeconds);
         void EvaluateEvictions();

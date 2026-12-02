@@ -1,12 +1,13 @@
 #pragma once
 
 #include "core/Config.h"
+#include "core/FastPtrTable.h"
 #include "core/TexelDensity.h"
 #include "core/TiledTextureManager.h"
 
+#include <chrono>
 #include <cstdint>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace stt::skse
@@ -27,7 +28,7 @@ namespace stt::skse
         void Configure(const Config& config) noexcept { m_config = config; }
 
         // Performs up to config.sceneScanBudgetMs milliseconds of scene-graph scanning.
-        void Step(TiledTextureManager& manager);
+        void Step(TiledTextureManager& manager, bool previewMenuOpen = false);
 
         // Main-thread ONLY: walks RE::MistMenu::loadScreenModel and logoShaderProperty while
         // LoadingMenu/MistMenu is open and snapshots live texture keys for pinned promotion.
@@ -62,23 +63,25 @@ namespace stt::skse
 
         [[nodiscard]] bool ReadActiveCamera(CameraView& outCamera, CameraDiagnostics* outDiag = nullptr) const;
         void BeginNewPass();
-        void ScanInventoryPreviews(TiledTextureManager& manager);
+        void ScanInventoryPreviews(TiledTextureManager& manager, bool previewMenuOpen);
         void ProcessGeometry(
             RE::BSGeometry* geom,
             const CameraView& camera,
-            TiledTextureManager& manager,
             bool pinnedFullRes);
         [[nodiscard]] float GetOrComputeTexelFactor(RE::BSGeometry* geom);
         void GatherAndSubmitTextures(
             RE::BSGeometry* geom,
             const DemandEstimate& demand,
-            TiledTextureManager& manager,
             bool pinnedFullRes);
+        void FlushStepBatch(TiledTextureManager& manager);
 
         Config m_config{};
         std::vector<RE::NiPointer<RE::NiAVObject>> m_stack;
-        std::unordered_set<const RE::NiAVObject*> m_visitedThisPass;
+        FlatPtrSet m_visitedThisPass{ 8192u };
+        FlatDemandBatch m_stepBatch{ 512u };
+        ScanIdleThrottle m_idleThrottle;
         std::unordered_map<const void*, float> m_texelFactorCache; // BSGraphics::TriShape* -> localTexelFactor
+        std::chrono::steady_clock::time_point m_passStartTime{};
         std::uint64_t m_completedPasses = 0;
         std::uint32_t m_lastPassTotalNodes = 0;
         double m_lastStepMs = 0.0;
@@ -94,5 +97,6 @@ namespace stt::skse
         std::uint32_t m_passZeroBounds = 0;
         std::uint32_t m_passTexelHits = 0;
         std::uint32_t m_passTexSubmits = 0;
+        std::uint32_t m_passBatchFlushes = 0;
     };
 }

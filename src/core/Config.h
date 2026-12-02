@@ -29,7 +29,7 @@ namespace stt
         float fadeDurationMs = 90.0f;
         double evictDelaySeconds = 8.0;
         double uploadBudgetMBPerFrame = 8.0;
-        double sceneScanBudgetMs = 0.50;
+        double sceneScanBudgetMs = 0.35;
         std::uint32_t workerThreads = 2;
         bool verifyDdsBeforeEvict = true;
         std::uint32_t vramReserveMB = 0;       // 0 = always active; >0 = engage eviction only when free VRAM < reserve

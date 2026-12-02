@@ -1,3 +1,4 @@
+#include "core/FastPtrTable.h"
 #include "core/TexelDensity.h"
 
 #include <DirectXPackedVector.h>
@@ -147,4 +148,102 @@ TEST_CASE("ComputeVerticalFovRadians handles both unit-plane and near-plane-scal
     REQUIRE(demand.inFront);
     const auto targetMip = stt::ComputeTargetMip(4096, 4, 0, demand.requiredPixels, 0.0f);
     REQUIRE(targetMip <= 1u);
+}
+
+TEST_CASE("FlatPtrSet deduplicates pointers across growth and O(1) generation clears", "[scanner]")
+{
+    stt::FlatPtrSet set(64u);
+    REQUIRE_FALSE(set.Insert(nullptr));
+    REQUIRE(set.Size() == 0u);
+
+    std::vector<int> dummyNodes(500);
+    for (int i = 0; i < 500; ++i) {
+        REQUIRE(set.Insert(&dummyNodes[i]));
+        REQUIRE_FALSE(set.Insert(&dummyNodes[i]));
+        REQUIRE(set.Contains(&dummyNodes[i]));
+    }
+    REQUIRE(set.Size() == 500u);
+    const std::size_t grownCap = set.Capacity();
+    REQUIRE(grownCap >= 1024u);
+
+    // Clear() resets logical membership in O(1) while preserving capacity (zero reallocs).
+    set.Clear();
+    REQUIRE(set.Size() == 0u);
+    REQUIRE(set.Capacity() == grownCap);
+    REQUIRE_FALSE(set.Contains(&dummyNodes[0]));
+    REQUIRE(set.Insert(&dummyNodes[0]));
+    REQUIRE(set.Size() == 1u);
+}
+
+TEST_CASE("FlatDemandBatch deduplicates textures keeping max demand, priority, pin, and non-empty path", "[scanner]")
+{
+    stt::FlatDemandBatch batch(64u);
+    int texA = 0;
+    int texB = 0;
+
+    batch.Add(&texA, "", 512.0f, 100.0f, false);
+    batch.Add(&texA, "textures\\wall01.dds", 2048.0f, 50.0f, false);
+    batch.Add(&texA, "textures\\ignored_dup.dds", 1024.0f, 400.0f, true);
+    batch.Add(&texB, "textures\\floor01.dds", 768.0f, 200.0f, false);
+
+    REQUIRE(batch.Size() == 2u);
+    const auto items = batch.Items();
+    REQUIRE(items[0].texture == &texA);
+    REQUIRE(items[0].rawDdsPath == "textures\\wall01.dds");
+    REQUIRE(items[0].requiredPixels == Catch::Approx(2048.0f));
+    REQUIRE(items[0].priority == Catch::Approx(400.0f));
+    REQUIRE(items[0].pinnedFullRes);
+
+    REQUIRE(items[1].texture == &texB);
+    REQUIRE(items[1].rawDdsPath == "textures\\floor01.dds");
+    REQUIRE(items[1].requiredPixels == Catch::Approx(768.0f));
+    REQUIRE_FALSE(items[1].pinnedFullRes);
+
+    batch.Clear();
+    REQUIRE(batch.Empty());
+    batch.Add(&texA, "textures\\wall01.dds", 256.0f, 10.0f, false);
+    REQUIRE(batch.Size() == 1u);
+    REQUIRE(batch.Items()[0].requiredPixels == Catch::Approx(256.0f));
+    REQUIRE_FALSE(batch.Items()[0].pinnedFullRes);
+}
+
+TEST_CASE("ScanIdleThrottle skips redundant passes when stationary and wakes on move, turn, or refresh", "[scanner]")
+{
+    stt::ScanIdleThrottle throttle;
+    stt::CameraView cam{};
+    cam.position = { 100.0f, 200.0f, 50.0f };
+    cam.forward = { 0.0f, 1.0f, 0.0f };
+
+    // First pass always starts immediately.
+    REQUIRE(throttle.ShouldStartPass(cam, 10.0, false));
+    throttle.RecordPassCompleted(cam, 10.0);
+
+    // Completely stationary within 0.50s -> throttled.
+    REQUIRE_FALSE(throttle.ShouldStartPass(cam, 10.10, false));
+    REQUIRE_FALSE(throttle.ShouldStartPass(cam, 10.45, false));
+
+    // Tiny sub-threshold jitter (< 24 units) still throttled.
+    stt::CameraView tinyMove = cam;
+    tinyMove.position.x += 5.0f;
+    REQUIRE_FALSE(throttle.ShouldStartPass(tinyMove, 10.20, false));
+
+    // Forced immediate (post-reset burst / diag pending) wakes immediately.
+    REQUIRE(throttle.ShouldStartPass(cam, 10.10, true));
+
+    // Moving >= 24 units wakes immediately.
+    stt::CameraView moved = cam;
+    moved.position.y += 30.0f;
+    REQUIRE(throttle.ShouldStartPass(moved, 10.05, false));
+
+    // Rotating > ~2.6 deg wakes immediately.
+    stt::CameraView turned = cam;
+    turned.forward = { 0.1f, 0.994987f, 0.0f }; // ~5.7 deg
+    REQUIRE(throttle.ShouldStartPass(turned, 10.05, false));
+
+    // Periodic 0.50s refresh catches moving NPCs even when camera is completely still.
+    REQUIRE(throttle.ShouldStartPass(cam, 10.55, false));
+
+    // Reset clears stored pose.
+    throttle.Reset();
+    REQUIRE(throttle.ShouldStartPass(cam, 10.05, false));
 }
