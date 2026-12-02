@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     HardwareTextureStreaming
-    VERSION 0.1.6
+    VERSION 0.1.7
     LANGUAGES C CXX
 )
 
@@ -74,7 +74,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# SKSE plugin DLL (Skyrim SE 1.5.97 + AE 1.6.x via CommonLibSSE-NG)
+# SKSE plugin DLL (Skyrim SE 1.5.97 + AE 1.6.x + VR 1.4.15 via CommonLibSSE-NG)
 # ---------------------------------------------------------------------------
 if(STT_BUILD_PLUGIN)
     add_compile_definitions(SKYRIM)

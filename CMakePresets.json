@@ -8,14 +8,14 @@
   "configurePresets": [
     {
       "name": "default",
-      "displayName": "HardwareTextureStreaming (SE 1.5.97 + AE 1.6.x via TRP_DEPENDENCY_ROOT)",
+      "displayName": "HardwareTextureStreaming (SE 1.5.97 + AE 1.6.x + VR 1.4.15 via TRP_DEPENDENCY_ROOT)",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/out/build/default",
       "cacheVariables": {
         "ENABLE_SKYRIM_AE": "ON",
         "ENABLE_SKYRIM_SE": "ON",
-        "ENABLE_SKYRIM_VR": "OFF",
+        "ENABLE_SKYRIM_VR": "ON",
         "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",

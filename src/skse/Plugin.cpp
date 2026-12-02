@@ -101,7 +101,8 @@ extern "C" DLLEXPORT bool __cdecl SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 
     SKSE::Init(a_skse, SKSE::InitInfo{ .log = false });
     InitializeLogging(g_startupConfig.logLevel);
-    logger::info("{} {} starting (Skyrim {})", Plugin::NAME, Plugin::VERSION_STRING, a_skse->RuntimeVersion().string());
+    const char* runtimeEdition = REL::Module::IsVR() ? "VR" : (REL::Module::IsAE() ? "AE" : "SE");
+    logger::info("{} {} starting (Skyrim {} {})", Plugin::NAME, Plugin::VERSION_STRING, runtimeEdition, a_skse->RuntimeVersion().string());
 
     // Guard against stale pre-rename SkyrimTiledTextures.dll left in SKSE\Plugins (e.g. from MO2 Merge):
     // both DLLs hooking D3D11CreateDeviceAndSwapChain / Renderer::Begin simultaneously would collide.

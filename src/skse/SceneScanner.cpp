@@ -182,26 +182,86 @@ namespace stt::skse
         outCamera.position = { pos.x, pos.y, pos.z };
 
         const auto screenSize = RE::BSGraphics::Renderer::GetScreenSize();
-        const float screenW = screenSize.width > 0 ? static_cast<float>(screenSize.width) : 1920.0f;
-        const float screenH = screenSize.height > 0 ? static_cast<float>(screenSize.height) : 1080.0f;
+        float screenW = screenSize.width > 0 ? static_cast<float>(screenSize.width) : 1920.0f;
+        float screenH = screenSize.height > 0 ? static_cast<float>(screenSize.height) : 1080.0f;
+
+#ifdef ENABLE_SKYRIM_VR
+        // On Skyrim VR, BSGraphics::State::screenWidth/Height reflects the small desktop mirror window
+        // (often 800x600), NOT the HMD eye render target. Match Community Shaders VR by querying the
+        // actual kMAIN render target dimensions so texel density matches HMD eye resolution.
+        if (REL::Module::IsVR()) {
+            if (auto* rd = RE::BSGraphics::Renderer::GetRendererDataSingleton()) {
+                if (auto* mainTex = reinterpret_cast<ID3D11Texture2D*>(rd->renderTargets[RE::RENDER_TARGETS::kMAIN].texture)) {
+                    D3D11_TEXTURE2D_DESC mainDesc{};
+                    mainTex->GetDesc(&mainDesc);
+                    if (mainDesc.Width > 0u && mainDesc.Height > 0u) {
+                        screenW = static_cast<float>(mainDesc.Width);
+                        screenH = static_cast<float>(mainDesc.Height);
+                    }
+                }
+            }
+        }
+#endif
         outCamera.viewportHeightPx = screenH;
 
-        // Primary forward axis: ask Skyrim's NiCamera directly for the world-space center-screen ray
-        // so we never rely on hard-coded NiMatrix3 column conventions across camera setups.
+        // Primary forward axis: on flatscreen SE/AE, ask Skyrim's NiCamera for the world-space
+        // center-screen ray. On Skyrim VR, prefer RendererShadowState's live HMD eye ViewData
+        // (posAdjust midpoint, viewForward, and projMat._22), falling back to NiCamera world.rotate
+        // and per-eye viewFrustumArray.
         bool usedCenterRay = false;
-        RE::NiPoint3 rayOrigin{};
-        RE::NiPoint3 rayDir{};
-        if (worldCam->WindowPointToRay(
-                static_cast<std::int32_t>(screenW * 0.5f),
-                static_cast<std::int32_t>(screenH * 0.5f),
-                rayOrigin,
-                rayDir,
-                screenW,
-                screenH)) {
-            const float rayLen = std::sqrt(rayDir.x * rayDir.x + rayDir.y * rayDir.y + rayDir.z * rayDir.z);
-            if (std::isfinite(rayLen) && rayLen > 1e-4f) {
-                outCamera.forward = { rayDir.x / rayLen, rayDir.y / rayLen, rayDir.z / rayLen };
-                usedCenterRay = true;
+        bool usedVrProjFov = false;
+        float vrProjFovRad = 0.0f;
+
+#ifdef ENABLE_SKYRIM_VR
+        if (REL::Module::IsVR()) {
+            if (auto* shadowState = RE::BSGraphics::RendererShadowState::GetSingleton()) {
+                auto& vrShadow = shadowState->GetVRRuntimeData();
+                const auto eye0Pos = vrShadow.posAdjust.getEye(0);
+                const auto eye1Pos = vrShadow.posAdjust.getEye(1);
+                if (std::isfinite(eye0Pos.x) && std::isfinite(eye0Pos.y) && std::isfinite(eye0Pos.z) &&
+                    std::isfinite(eye1Pos.x) && std::isfinite(eye1Pos.y) && std::isfinite(eye1Pos.z) &&
+                    (std::fabs(eye0Pos.x) + std::fabs(eye0Pos.y) + std::fabs(eye0Pos.z)) > 1e-2f) {
+                    outCamera.position = {
+                        0.5f * (eye0Pos.x + eye1Pos.x),
+                        0.5f * (eye0Pos.y + eye1Pos.y),
+                        0.5f * (eye0Pos.z + eye1Pos.z) };
+                }
+                const auto eye0View = vrShadow.cameraData.getEye(0);
+                const float fx = eye0View.viewForward.x;
+                const float fy = eye0View.viewForward.y;
+                const float fz = eye0View.viewForward.z;
+                const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+                if (std::isfinite(flen) && flen > 1e-4f) {
+                    outCamera.forward = { fx / flen, fy / flen, fz / flen };
+                    usedCenterRay = true;
+                }
+                const float m11 = std::fabs(eye0View.projMat._22);
+                if (std::isfinite(m11) && m11 > 0.1f && m11 < 20.0f) {
+                    const float fov = 2.0f * std::atan(1.0f / m11);
+                    if (std::isfinite(fov) && fov >= 0.35f && fov <= 2.8f) {
+                        vrProjFovRad = fov;
+                        usedVrProjFov = true;
+                    }
+                }
+            }
+        }
+#endif
+
+        if (!REL::Module::IsVR()) {
+            RE::NiPoint3 rayOrigin{};
+            RE::NiPoint3 rayDir{};
+            if (worldCam->WindowPointToRay(
+                    static_cast<std::int32_t>(screenW * 0.5f),
+                    static_cast<std::int32_t>(screenH * 0.5f),
+                    rayOrigin,
+                    rayDir,
+                    screenW,
+                    screenH)) {
+                const float rayLen = std::sqrt(rayDir.x * rayDir.x + rayDir.y * rayDir.y + rayDir.z * rayDir.z);
+                if (std::isfinite(rayLen) && rayLen > 1e-4f) {
+                    outCamera.forward = { rayDir.x / rayLen, rayDir.y / rayLen, rayDir.z / rayLen };
+                    usedCenterRay = true;
+                }
             }
         }
 
@@ -219,25 +279,48 @@ namespace stt::skse
         }
 
         // Resolve vertical FOV robustly whether NiFrustum::fTop is unit-plane tan(vFov/2) or near-plane scaled.
+        // On Skyrim VR, prefer the live eye projection matrix, falling back to per-eye viewFrustumArray.
         const auto& rd2 = worldCam->GetRuntimeData2();
-        float worldFovDeg = 80.0f;
-        if (auto* playerCam = RE::PlayerCamera::GetSingleton()) {
-            const float rawFov = playerCam->GetRuntimeData2().worldFOV;
-            if (std::isfinite(rawFov) && rawFov >= 20.0f && rawFov <= 150.0f) {
-                worldFovDeg = rawFov;
+        RE::NiFrustum activeFrustum = rd2.viewFrustum;
+#ifdef ENABLE_SKYRIM_VR
+        if (REL::Module::IsVR()) {
+            const auto& vrd = worldCam->GetVRRuntimeData();
+            if (vrd.viewFrustumArray &&
+                std::isfinite(vrd.viewFrustumArray[0].fTop) &&
+                std::isfinite(vrd.viewFrustumArray[0].fBottom) &&
+                (vrd.viewFrustumArray[0].fTop - vrd.viewFrustumArray[0].fBottom) > 1e-3f) {
+                activeFrustum = vrd.viewFrustumArray[0];
             }
         }
-        outCamera.verticalFovRadians = ComputeVerticalFovRadians(
-            rd2.viewFrustum.fTop,
-            rd2.viewFrustum.fNear,
-            worldFovDeg,
-            screenW,
-            screenH);
+#endif
+        const float effectiveFTop =
+            (std::isfinite(activeFrustum.fTop) && std::isfinite(activeFrustum.fBottom) &&
+             activeFrustum.fTop > 0.0f && activeFrustum.fBottom < 0.0f)
+                ? 0.5f * (std::fabs(activeFrustum.fTop) + std::fabs(activeFrustum.fBottom))
+                : activeFrustum.fTop;
+
+        float worldFovDeg = REL::Module::IsVR() ? 100.0f : 80.0f;
+        if (!REL::Module::IsVR()) {
+            if (auto* playerCam = RE::PlayerCamera::GetSingleton()) {
+                const float rawFov = playerCam->GetRuntimeData2().worldFOV;
+                if (std::isfinite(rawFov) && rawFov >= 20.0f && rawFov <= 150.0f) {
+                    worldFovDeg = rawFov;
+                }
+            }
+        }
+        outCamera.verticalFovRadians = usedVrProjFov
+            ? vrProjFovRad
+            : ComputeVerticalFovRadians(
+                  effectiveFTop,
+                  activeFrustum.fNear,
+                  worldFovDeg,
+                  screenW,
+                  screenH);
 
         if (outDiag) {
             outDiag->usedCenterRay = usedCenterRay;
-            outDiag->frustumTop = rd2.viewFrustum.fTop;
-            outDiag->frustumNear = rd2.viewFrustum.fNear;
+            outDiag->frustumTop = effectiveFTop;
+            outDiag->frustumNear = activeFrustum.fNear;
             outDiag->worldFovDeg = worldFovDeg;
             outDiag->screenW = screenW;
             outDiag->screenH = screenH;

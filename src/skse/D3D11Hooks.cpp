@@ -324,9 +324,23 @@ namespace stt::skse
             D3D_FEATURE_LEVEL*,
             ID3D11DeviceContext**);
 
+        using D3D11CreateDeviceFn = HRESULT(WINAPI*)(
+            IDXGIAdapter*,
+            D3D_DRIVER_TYPE,
+            HMODULE,
+            UINT,
+            const D3D_FEATURE_LEVEL*,
+            UINT,
+            UINT,
+            ID3D11Device**,
+            D3D_FEATURE_LEVEL*,
+            ID3D11DeviceContext**);
+
         using ContextFlushFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
 
         D3D11CreateDeviceAndSwapChainFn g_origD3D11CreateDeviceAndSwapChain = nullptr;
+        D3D11CreateDeviceFn g_origD3D11CreateDevice = nullptr;
+        thread_local bool t_inCreateDeviceAndSwapChain = false;
         std::atomic<CreateTexture2DFn> g_origCreateTexture2D{ nullptr };
         std::atomic<ContextFlushFn> g_origContextFlush{ nullptr };
 
@@ -661,6 +675,13 @@ namespace stt::skse
             ID3D11DeviceContext** ppImmediateContext)
         {
             // Pure pass-through: never touch or wrap the swapchain so TRP/ENB/CS/ReShade own it undisturbed.
+            struct ScopedCreateFlag
+            {
+                bool prev;
+                ScopedCreateFlag() noexcept : prev(t_inCreateDeviceAndSwapChain) { t_inCreateDeviceAndSwapChain = true; }
+                ~ScopedCreateFlag() noexcept { t_inCreateDeviceAndSwapChain = prev; }
+            } createGuard;
+
             const HRESULT hr = g_origD3D11CreateDeviceAndSwapChain(
                 pAdapter,
                 DriverType,
@@ -676,6 +697,43 @@ namespace stt::skse
                 ppImmediateContext);
 
             if (SUCCEEDED(hr) && ppDevice && *ppDevice && ppImmediateContext && *ppImmediateContext) {
+                AttachToDevice(*ppDevice, *ppImmediateContext);
+            }
+            return hr;
+        }
+
+        HRESULT WINAPI hk_D3D11CreateDevice(
+            IDXGIAdapter* pAdapter,
+            D3D_DRIVER_TYPE DriverType,
+            HMODULE Software,
+            UINT Flags,
+            const D3D_FEATURE_LEVEL* pFeatureLevels,
+            UINT FeatureLevels,
+            UINT SDKVersion,
+            ID3D11Device** ppDevice,
+            D3D_FEATURE_LEVEL* pFeatureLevel,
+            ID3D11DeviceContext** ppImmediateContext)
+        {
+            const HRESULT hr = g_origD3D11CreateDevice(
+                pAdapter,
+                DriverType,
+                Software,
+                Flags,
+                pFeatureLevels,
+                FeatureLevels,
+                SDKVersion,
+                ppDevice,
+                pFeatureLevel,
+                ppImmediateContext);
+
+            const bool isHardwareDriver =
+                (DriverType == D3D_DRIVER_TYPE_HARDWARE) ||
+                (DriverType == D3D_DRIVER_TYPE_UNKNOWN && pAdapter != nullptr);
+            if (!t_inCreateDeviceAndSwapChain &&
+                isHardwareDriver &&
+                SUCCEEDED(hr) &&
+                ppDevice && *ppDevice &&
+                ppImmediateContext && *ppImmediateContext) {
                 AttachToDevice(*ppDevice, *ppImmediateContext);
             }
             return hr;
@@ -862,7 +920,9 @@ namespace stt::skse
             // the main thread with dt clamped to 0.25s, so alt-tabbing back and immediately loading a
             // save left g_acceptTiledCreations=false for the entire loading screen, forcing thousands
             // of world textures to allocate non-tiled and exhaust VRAM.
-            const bool isForeground = IsSkyrimForeground();
+            // On VR, players routinely keep the desktop mirror window unfocused or minimized while
+            // rendering continuously to the HMD, so do not pause streaming on desktop focus loss.
+            const bool isForeground = REL::Module::IsVR() ? true : IsSkyrimForeground();
             if (!isForeground) {
                 if (g_wasForeground) {
                     logger::info("[D3D11Hooks] Window lost focus; pausing streaming/compaction until foreground settles");
@@ -1165,6 +1225,23 @@ namespace stt::skse
                         DetourKindName(res.kind));
                 } else {
                     logger::error("[D3D11Hooks] Failed to hook d3d11!D3D11CreateDeviceAndSwapChain");
+                }
+            }
+            if (REL::Module::IsVR()) {
+                const auto createDevProc = reinterpret_cast<std::uintptr_t>(::GetProcAddress(d3d11, "D3D11CreateDevice"));
+                if (createDevProc) {
+                    const auto res = InstallSafeDetour(
+                        createDevProc,
+                        reinterpret_cast<std::uintptr_t>(&hk_D3D11CreateDevice),
+                        &NukemDetourFallback);
+                    if (res.trampoline) {
+                        g_origD3D11CreateDevice = reinterpret_cast<D3D11CreateDeviceFn>(res.trampoline);
+                        logger::info(
+                            "[D3D11Hooks] Installed VR pass-through hook on d3d11!D3D11CreateDevice (mode={})",
+                            DetourKindName(res.kind));
+                    } else {
+                        logger::warn("[D3D11Hooks] Failed to hook d3d11!D3D11CreateDevice (VR fallback)");
+                    }
                 }
             }
         }
