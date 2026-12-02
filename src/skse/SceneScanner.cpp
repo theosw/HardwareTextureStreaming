@@ -845,6 +845,15 @@ namespace stt::skse
             }
         }
 
+        // Instanced grass clusters (BSMultiStreamInstanceTriShape): pin to Mip 0 as a safety net
+        // for any square Complex Grass texture stored in a generic folder (e.g. textures\plants\)
+        // that slipped past creation-time grass exclusion, since D3D11 SetResourceMinLOD > 0 zeroes
+        // CS RunGrass.hlsl's `TexBaseSampler.Load(int3(0, y - 1, 0))` detection pixel.
+        if (!pinnedFullRes && geom->GetType() == RE::BSGeometry::Type::kMultiStreamInstanceTriShape) {
+            pinnedFullRes = true;
+            ++m_passInstancedGeoms;
+        }
+
         ++m_passGeoms;
 
         DemandEstimate demand{};

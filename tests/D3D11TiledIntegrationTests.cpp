@@ -1802,4 +1802,209 @@ TEST_CASE("D3D11.2 TiledTextureManager VRAM-reserve hysteresis and 3D preview in
         }
         manager.Shutdown();
     }
+
+    // Part H: Complex Grass compatibility (tested on BOTH Tier 2 and Tier 1 FL 11_0).
+    // Verifies that TryCreateTiledTexture declines Complex Grass textures (both 2:1 tall atlases and
+    // \grass\ / TESGrass folder paths) so they stay non-tiled (MinLOD = 0) and CS RunGrass.hlsl's
+    // `Tex.Load(int3(0, height - 1, 0))` returns exact Mip-0 normal-map data (whereas SetResourceMinLOD > 0
+    // on a tiled resource causes D3D11 hardware to zero out .Load(..., 0)).
+    {
+        constexpr const char* kComplexGrassCS = R"(
+Texture2D<float4> gTex : register(t0);
+SamplerState gSamp : register(s0);
+RWStructuredBuffer<uint4> gOut : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0, h = 0;
+    gTex.GetDimensions(w, h);
+    float4 cornerMip0 = gTex.Load(int3(0, int(h) - 1, 0));
+    float4 topSample  = gTex.SampleLevel(gSamp, float2(0.5, 0.25), 0.0);
+    gOut[0] = uint4(round(cornerMip0 * 255.0));
+    gOut[1] = uint4(round(topSample * 255.0));
+}
+)";
+
+        ComPtr<ID3DBlob> grassCsBlob, grassErrBlob;
+        REQUIRE(SUCCEEDED(D3DCompile(
+            kComplexGrassCS,
+            std::strlen(kComplexGrassCS),
+            nullptr,
+            nullptr,
+            nullptr,
+            "main",
+            "cs_5_0",
+            0,
+            0,
+            &grassCsBlob,
+            &grassErrBlob)));
+
+        constexpr std::uint32_t kGrassW = 512;
+        constexpr std::uint32_t kGrassH = 1024;
+        constexpr std::uint32_t kGrassMips = 11;
+
+        std::vector<std::vector<std::uint8_t>> gMipBytes(kGrassMips);
+        std::vector<D3D11_SUBRESOURCE_DATA> gSubs(kGrassMips);
+        for (std::uint32_t m = 0; m < kGrassMips; ++m) {
+            const auto ml = stt::ComputeMipLayout(DXGI_FORMAT_R8G8B8A8_UNORM, kGrassW, kGrassH, m, 0);
+            gMipBytes[m].resize(static_cast<std::size_t>(ml.byteSize));
+            if (m == 0) {
+                const std::size_t halfBytes = static_cast<std::size_t>(ml.rowPitch) * (ml.height / 2u);
+                for (std::size_t i = 0; i + 3 < halfBytes; i += 4) {
+                    gMipBytes[m][i + 0] = 20;
+                    gMipBytes[m][i + 1] = 220;
+                    gMipBytes[m][i + 2] = 40;
+                    gMipBytes[m][i + 3] = 255;
+                }
+                for (std::size_t i = halfBytes; i + 3 < gMipBytes[m].size(); i += 4) {
+                    gMipBytes[m][i + 0] = 128;
+                    gMipBytes[m][i + 1] = 128;
+                    gMipBytes[m][i + 2] = 255;
+                    gMipBytes[m][i + 3] = 255;
+                }
+            } else {
+                FillSolidRGBA(gMipBytes[m], 30, 60, 210, 255);
+            }
+            gSubs[m].pSysMem = gMipBytes[m].data();
+            gSubs[m].SysMemPitch = ml.rowPitch;
+            gSubs[m].SysMemSlicePitch = ml.slicePitch;
+        }
+
+        const auto gHdrBytes = stt::BuildDX10DDSHeader(kGrassW, kGrassH, kGrassMips, DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto gParsedHdr = stt::ParseDDSHeader(gHdrBytes);
+        REQUIRE(gParsedHdr.has_value());
+
+        auto runComplexGrassCheck = [&](ID3D11Device* testDev, ID3D11DeviceContext* testCtx) {
+            ComPtr<ID3D11ComputeShader> gCs;
+            REQUIRE(SUCCEEDED(testDev->CreateComputeShader(
+                grassCsBlob->GetBufferPointer(), grassCsBlob->GetBufferSize(), nullptr, &gCs)));
+
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxLOD = D3D11_FLOAT32_MAX;
+            ComPtr<ID3D11SamplerState> gSamp;
+            REQUIRE(SUCCEEDED(testDev->CreateSamplerState(&sd, &gSamp)));
+
+            D3D11_BUFFER_DESC bd{};
+            bd.ByteWidth = sizeof(std::uint32_t) * 8;
+            bd.Usage = D3D11_USAGE_DEFAULT;
+            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            bd.StructureByteStride = sizeof(std::uint32_t) * 4;
+            ComPtr<ID3D11Buffer> gGpuBuf;
+            REQUIRE(SUCCEEDED(testDev->CreateBuffer(&bd, nullptr, &gGpuBuf)));
+
+            D3D11_BUFFER_DESC stgDesc{};
+            stgDesc.ByteWidth = bd.ByteWidth;
+            stgDesc.Usage = D3D11_USAGE_STAGING;
+            stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Buffer> gStgBuf;
+            REQUIRE(SUCCEEDED(testDev->CreateBuffer(&stgDesc, nullptr, &gStgBuf)));
+
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+            uavd.Format = DXGI_FORMAT_UNKNOWN;
+            uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            uavd.Buffer.NumElements = 2;
+            ComPtr<ID3D11UnorderedAccessView> gUav;
+            REQUIRE(SUCCEEDED(testDev->CreateUnorderedAccessView(gGpuBuf.Get(), &uavd, &gUav)));
+
+            auto dispatchAndRead = [&](ID3D11ShaderResourceView* gSrv) -> std::array<std::uint32_t, 8> {
+                ID3D11SamplerState* sArr[] = { gSamp.Get() };
+                ID3D11ShaderResourceView* srvArr[] = { gSrv };
+                ID3D11UnorderedAccessView* uavArr[] = { gUav.Get() };
+                testCtx->CSSetShader(gCs.Get(), nullptr, 0);
+                testCtx->CSSetSamplers(0, 1, sArr);
+                testCtx->CSSetShaderResources(0, 1, srvArr);
+                testCtx->CSSetUnorderedAccessViews(0, 1, uavArr, nullptr);
+                testCtx->Dispatch(1, 1, 1);
+
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                ID3D11UnorderedAccessView* nullUav = nullptr;
+                testCtx->CSSetShaderResources(0, 1, &nullSrv);
+                testCtx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+
+                testCtx->CopyResource(gStgBuf.Get(), gGpuBuf.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                REQUIRE(SUCCEEDED(testCtx->Map(gStgBuf.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+                std::array<std::uint32_t, 8> out{};
+                std::memcpy(out.data(), mapped.pData, sizeof(out));
+                testCtx->Unmap(gStgBuf.Get(), 0);
+                return out;
+            };
+
+            stt::Config cfg{};
+            cfg.poolBudgetMB = 32;
+            cfg.chunkSizeMB = 16;
+            cfg.minStreamDimension = 512;
+            cfg.minResidentDimension = 256;
+            cfg.enableCompaction = false;
+            cfg.workerThreads = 1;
+
+            stt::TiledTextureManager manager;
+            REQUIRE(manager.Initialize(testDev, testCtx, cfg, nullptr));
+            manager.SetDeferAllGpuInits(false);
+            manager.SetAllowExistingTextureOps(true);
+
+            D3D11_TEXTURE2D_DESC gDesc{};
+            gDesc.Width = kGrassW;
+            gDesc.Height = kGrassH;
+            gDesc.MipLevels = kGrassMips;
+            gDesc.ArraySize = 1;
+            gDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            gDesc.SampleDesc.Count = 1;
+            gDesc.Usage = D3D11_USAGE_IMMUTABLE;
+            gDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            // 1. 2:1 tall Complex Grass atlas in custom folder is declined by TryCreateTiledTexture
+            //    so Skyrim creates a standard non-tiled texture (MinLOD = 0) and .Load(..., 0) succeeds.
+            ComPtr<ID3D11Texture2D> declinedTex;
+            REQUIRE_FALSE(manager.TryCreateTiledTexture(
+                &DirectCreateTexture2D, testDev, &gDesc, gSubs.data(), &declinedTex,
+                "textures\\folkvangr\\fg_clover.dds", &*gParsedHdr));
+            REQUIRE(declinedTex == nullptr);
+
+            // 2. Square texture under \grass\ is also declined.
+            REQUIRE_FALSE(manager.TryCreateTiledTexture(
+                &DirectCreateTexture2D, testDev, &texDesc, subresources.data(), &declinedTex,
+                "textures\\landscape\\grass\\v_clover.dds", &*parsedHdr));
+            REQUIRE(declinedTex == nullptr);
+
+            // 3. Fallback non-tiled creation preserves exact Mip-0 corner .Load(int3(0, h - 1, 0)) & diffuse.
+            ComPtr<ID3D11Texture2D> grassTex;
+            REQUIRE(SUCCEEDED(testDev->CreateTexture2D(&gDesc, gSubs.data(), &grassTex)));
+            ComPtr<ID3D11ShaderResourceView> gSrv;
+            REQUIRE(SUCCEEDED(testDev->CreateShaderResourceView(grassTex.Get(), nullptr, &gSrv)));
+
+            const auto gpuRead = dispatchAndRead(gSrv.Get());
+            REQUIRE(gpuRead[0] == 128);
+            REQUIRE(gpuRead[1] == 128);
+            REQUIRE(gpuRead[2] == 255);
+            REQUIRE(gpuRead[3] == 255);
+            REQUIRE(gpuRead[4] == 20);
+            REQUIRE(gpuRead[5] == 220);
+            REQUIRE(gpuRead[6] == 40);
+
+            gSrv.Reset();
+            grassTex.Reset();
+            testCtx->ClearState();
+            testCtx->Flush();
+            manager.Shutdown();
+        };
+
+        // Test on Tier 2 device (FL 11_1)
+        runComplexGrassCheck(device.Get(), context.Get());
+
+        // Also test on Tier 1 device (FL 11_0, Skyrim SE's exact feature level!)
+        ComPtr<ID3D11Device> dev110;
+        ComPtr<ID3D11DeviceContext> ctx110;
+        const D3D_FEATURE_LEVEL fl110[] = { D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL outFl = D3D_FEATURE_LEVEL_11_0;
+        if (SUCCEEDED(D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fl110, 1,
+                D3D11_SDK_VERSION, &dev110, &outFl, &ctx110)) && dev110 && ctx110) {
+            runComplexGrassCheck(dev110.Get(), ctx110.Get());
+        }
+    }
 }

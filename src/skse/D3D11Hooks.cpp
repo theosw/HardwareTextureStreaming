@@ -1,5 +1,6 @@
 #include "skse/D3D11Hooks.h"
 
+#include "core/SafeDetour.h"
 #include "core/TiledTextureManager.h"
 #include "skse/BSResourceHooks.h"
 #include "skse/SceneScanner.h"
@@ -51,6 +52,7 @@ namespace stt::skse
         std::atomic<bool> g_dataLoaded{ false };
         bool g_loadScreenSinkRegistered = false;
         std::vector<std::string> g_autoLoadScreenExclusions;
+        std::vector<std::string> g_autoGrassExclusions;
         constexpr double kPostLoadSettleSec = 0.10;
         double g_postLoadSettleRemainingSec = kPostLoadSettleSec;
         std::chrono::steady_clock::time_point g_focusSettleUntil{};
@@ -103,6 +105,16 @@ namespace stt::skse
                 if (std::find(cfg.exclusionSubstrings.begin(), cfg.exclusionSubstrings.end(), ex) ==
                     cfg.exclusionSubstrings.end()) {
                     cfg.exclusionSubstrings.push_back(ex);
+                }
+            }
+        }
+
+        void AppendAutoGrassExclusions(Config& cfg)
+        {
+            for (const auto& sub : g_autoGrassExclusions) {
+                if (std::find(cfg.grassExclusionSubstrings.begin(), cfg.grassExclusionSubstrings.end(), sub) ==
+                    cfg.grassExclusionSubstrings.end()) {
+                    cfg.grassExclusionSubstrings.push_back(sub);
                 }
             }
         }
@@ -200,6 +212,93 @@ namespace stt::skse
                 logger::info(
                     "[D3D11Hooks] Auto-excluded {} loading-screen texture folder(s): {}",
                     g_autoLoadScreenExclusions.size(),
+                    joined);
+            }
+        }
+
+        // Auto-discovers custom grass mod folders from loaded RE::TESGrass records (e.g. Folkvangr,
+        // Skoglendi, Origins of Forest, Veydosebrom) so Complex Grass textures in non-standard folders
+        // stay non-tiled (MinLOD = 0) and never break CS RunGrass.hlsl .Load(int3(0, y - 1, 0)) / ENB.
+        void HarvestGrassExclusions()
+        {
+            auto* dataHandler = RE::TESDataHandler::GetSingleton();
+            if (!dataHandler) {
+                return;
+            }
+
+            static constexpr std::string_view kGenericWorldFolders[] = {
+                "actors", "animobjects", "architecture", "armor", "characters", "clothes", "clutter",
+                "creatures", "dlc01", "dlc02", "dungeons", "effects", "furniture", "landscape",
+                "magic", "markers", "plants", "props", "rocks", "scb", "sky", "terrain", "traps",
+                "trees", "water", "weapons", "worldobjects"
+            };
+
+            std::vector<std::string> folders;
+            for (auto* grass : dataHandler->GetFormArray<RE::TESGrass>()) {
+                if (!grass) {
+                    continue;
+                }
+                const char* rawModel = grass->GetModel();
+                if (!rawModel || !*rawModel) {
+                    continue;
+                }
+                std::string path = rawModel;
+                for (char& c : path) {
+                    if (c == '/') c = '\\';
+                    else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                while (!path.empty() && path.front() == '\\') {
+                    path.erase(path.begin());
+                }
+                if (path.rfind("meshes\\", 0) == 0) {
+                    path.erase(0, 7);
+                }
+                const auto slash = path.find('\\');
+                if (slash == std::string::npos || slash < 2u) {
+                    continue;
+                }
+                const std::string_view topFolder(path.data(), slash);
+                if (topFolder == "grass") {
+                    continue; // Already covered by default "\grass\" rule
+                }
+                bool isGeneric = false;
+                for (const auto generic : kGenericWorldFolders) {
+                    if (topFolder == generic) {
+                        isGeneric = true;
+                        break;
+                    }
+                }
+                if (isGeneric) {
+                    continue;
+                }
+                std::string texSub = "textures\\";
+                texSub.append(topFolder);
+                texSub.push_back('\\');
+                if (std::find(folders.begin(), folders.end(), texSub) == folders.end()) {
+                    folders.push_back(std::move(texSub));
+                }
+            }
+            std::sort(folders.begin(), folders.end());
+            g_autoGrassExclusions = std::move(folders);
+
+            if (!g_autoGrassExclusions.empty()) {
+                Config cfgCopy{};
+                {
+                    std::scoped_lock lk(g_configMutex);
+                    AppendAutoGrassExclusions(g_config);
+                    cfgCopy = g_config;
+                }
+                if (g_manager.IsSupported()) {
+                    g_manager.ApplyRuntimeConfig(cfgCopy);
+                }
+                std::string joined;
+                for (std::size_t i = 0; i < g_autoGrassExclusions.size(); ++i) {
+                    if (i > 0) joined += ", ";
+                    joined += g_autoGrassExclusions[i];
+                }
+                logger::info(
+                    "[D3D11Hooks] Auto-excluded {} grass mod folder(s) for Complex Grass compatibility: {}",
+                    g_autoGrassExclusions.size(),
                     joined);
             }
         }
@@ -895,6 +994,11 @@ namespace stt::skse
             }
         }
 
+        std::uintptr_t NukemDetourFallback(std::uintptr_t target, std::uintptr_t detour)
+        {
+            return Detours::X64::DetourFunction(target, detour);
+        }
+
         void InstallRendererFrameHooks()
         {
             if (!g_rendererBeginHooked) {
@@ -903,15 +1007,18 @@ namespace stt::skse
                 if (!targetAddr) {
                     logger::error("[D3D11Hooks] Could not resolve BSGraphics::Renderer::Begin");
                 } else {
-                    const auto trampoline = Detours::X64::DetourFunction(
+                    const auto res = InstallSafeDetour(
                         targetAddr,
-                        reinterpret_cast<std::uintptr_t>(&hk_RendererBegin));
-                    if (!trampoline) {
+                        reinterpret_cast<std::uintptr_t>(&hk_RendererBegin),
+                        &NukemDetourFallback);
+                    if (!res.trampoline) {
                         logger::error("[D3D11Hooks] Failed to detour BSGraphics::Renderer::Begin");
                     } else {
-                        g_origRendererBegin = reinterpret_cast<RendererBeginFn>(trampoline);
+                        g_origRendererBegin = reinterpret_cast<RendererBeginFn>(res.trampoline);
                         g_rendererBeginHooked = true;
-                        logger::info("[D3D11Hooks] Hooked BSGraphics::Renderer::Begin (swapchain-free per-frame tick)");
+                        logger::info(
+                            "[D3D11Hooks] Hooked BSGraphics::Renderer::Begin (mode={}, swapchain-free per-frame tick)",
+                            DetourKindName(res.kind));
                     }
                 }
             }
@@ -922,15 +1029,18 @@ namespace stt::skse
                 if (!targetAddr) {
                     logger::error("[D3D11Hooks] Could not resolve BSGraphics::Renderer::End");
                 } else {
-                    const auto trampoline = Detours::X64::DetourFunction(
+                    const auto res = InstallSafeDetour(
                         targetAddr,
-                        reinterpret_cast<std::uintptr_t>(&hk_RendererEnd));
-                    if (!trampoline) {
+                        reinterpret_cast<std::uintptr_t>(&hk_RendererEnd),
+                        &NukemDetourFallback);
+                    if (!res.trampoline) {
                         logger::error("[D3D11Hooks] Failed to detour BSGraphics::Renderer::End");
                     } else {
-                        g_origRendererEnd = reinterpret_cast<RendererEndFn>(trampoline);
+                        g_origRendererEnd = reinterpret_cast<RendererEndFn>(res.trampoline);
                         g_rendererEndHooked = true;
-                        logger::info("[D3D11Hooks] Hooked BSGraphics::Renderer::End (frame-window serialization active)");
+                        logger::info(
+                            "[D3D11Hooks] Hooked BSGraphics::Renderer::End (mode={}, frame-window serialization active)",
+                            DetourKindName(res.kind));
                     }
                 }
             }
@@ -1037,29 +1147,24 @@ namespace stt::skse
 
         InstallBSResourceReadHooks();
 
-        if (HMODULE d3d11 = ::GetModuleHandleW(L"d3d11.dll"); !d3d11) {
+        HMODULE d3d11 = ::GetModuleHandleW(L"d3d11.dll");
+        if (!d3d11) {
             d3d11 = ::LoadLibraryW(L"d3d11.dll");
-            if (d3d11) {
-                const auto proc = reinterpret_cast<std::uintptr_t>(::GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain"));
-                if (proc) {
-                    const auto tramp = Detours::X64::DetourFunction(
-                        proc,
-                        reinterpret_cast<std::uintptr_t>(&hk_D3D11CreateDeviceAndSwapChain));
-                    if (tramp) {
-                        g_origD3D11CreateDeviceAndSwapChain = reinterpret_cast<D3D11CreateDeviceAndSwapChainFn>(tramp);
-                        logger::info("[D3D11Hooks] Installed pass-through hook on d3d11!D3D11CreateDeviceAndSwapChain");
-                    }
-                }
-            }
-        } else {
+        }
+        if (d3d11) {
             const auto proc = reinterpret_cast<std::uintptr_t>(::GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain"));
             if (proc) {
-                const auto tramp = Detours::X64::DetourFunction(
+                const auto res = InstallSafeDetour(
                     proc,
-                    reinterpret_cast<std::uintptr_t>(&hk_D3D11CreateDeviceAndSwapChain));
-                if (tramp) {
-                    g_origD3D11CreateDeviceAndSwapChain = reinterpret_cast<D3D11CreateDeviceAndSwapChainFn>(tramp);
-                    logger::info("[D3D11Hooks] Installed pass-through hook on d3d11!D3D11CreateDeviceAndSwapChain");
+                    reinterpret_cast<std::uintptr_t>(&hk_D3D11CreateDeviceAndSwapChain),
+                    &NukemDetourFallback);
+                if (res.trampoline) {
+                    g_origD3D11CreateDeviceAndSwapChain = reinterpret_cast<D3D11CreateDeviceAndSwapChainFn>(res.trampoline);
+                    logger::info(
+                        "[D3D11Hooks] Installed pass-through hook on d3d11!D3D11CreateDeviceAndSwapChain (mode={})",
+                        DetourKindName(res.kind));
+                } else {
+                    logger::error("[D3D11Hooks] Failed to hook d3d11!D3D11CreateDeviceAndSwapChain");
                 }
             }
         }
@@ -1085,6 +1190,7 @@ namespace stt::skse
         }
         g_dataLoaded.store(true, std::memory_order_release);
         HarvestLoadScreenExclusions();
+        HarvestGrassExclusions();
         LogCoexistenceStatusOnce();
         if (!g_loadScreenSinkRegistered) {
             if (auto* ui = RE::UI::GetSingleton()) {
@@ -1131,6 +1237,7 @@ namespace stt::skse
     {
         Config merged = newConfig;
         AppendAutoLoadScreenExclusions(merged);
+        AppendAutoGrassExclusions(merged);
         {
             std::scoped_lock lk(g_configMutex);
             g_config.statsIntervalSeconds = merged.statsIntervalSeconds;
@@ -1147,6 +1254,7 @@ namespace stt::skse
             g_config.vramRefillGapMB = merged.vramRefillGapMB;
             g_config.pin3DPreviewsFullRes = merged.pin3DPreviewsFullRes;
             g_config.exclusionSubstrings = merged.exclusionSubstrings;
+            g_config.grassExclusionSubstrings = merged.grassExclusionSubstrings;
             g_config.requireCtrlShift = merged.requireCtrlShift;
             g_config.statusHotkey = merged.statusHotkey;
             g_config.toggleHotkey = merged.toggleHotkey;

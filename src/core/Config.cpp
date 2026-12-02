@@ -170,6 +170,30 @@ namespace stt
         return false;
     }
 
+    bool Config::IsGrassExclusionPath(std::string_view path) const
+    {
+        if (path.empty()) {
+            return false;
+        }
+        const std::string norm = NormalizeTexturePath(path);
+        for (const auto& sub : grassExclusionSubstrings) {
+            if (!sub.empty() && norm.find(sub) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool Config::ShouldExcludeComplexGrass(std::string_view path, std::uint32_t width, std::uint32_t height) const
+    {
+        // Canonical Complex Grass atlases stack diffuse (top) + normal (bottom) vertically (height == 2 * width).
+        // Excluding them from tiling keeps MinLOD = 0 so .Load(int3(0, y - 1, 0)) and DetectStaging always succeed.
+        if (width >= 512u && height == width * 2u) {
+            return true;
+        }
+        return IsGrassExclusionPath(path);
+    }
+
     Config LoadConfigFromFile(const std::filesystem::path& iniPath, std::string* warningOut)
     {
         Config cfg;

@@ -62,6 +62,15 @@ namespace stt
             "actors\\character\\eyes\\",
         };
 
+        // Substrings for Complex Grass / grass textures that must remain non-tiled (MinLOD = 0)
+        // because CS RunGrass.hlsl (.Load(int3(0, y - 1, 0))), CS GrassOptimizations DetectStaging,
+        // and ENB Complex Grass read Mip 0 directly (D3D11 SetResourceMinLOD > 0 zeroes .Load(..., 0)).
+        // Populated with defaults + RE::TESGrass auto-discovery at kDataLoaded.
+        std::vector<std::string> grassExclusionSubstrings = {
+            "\\grass\\",
+            "complexgrass",
+        };
+
         // [Debug]
         bool compatibilityProbeOnly = false;
         bool requireCtrlShift = true;
@@ -71,6 +80,8 @@ namespace stt
         std::uint32_t reloadConfigHotkey = 0x22; // VK_NEXT  (Page Down)
 
         [[nodiscard]] bool IsExcludedPath(std::string_view path) const;
+        [[nodiscard]] bool IsGrassExclusionPath(std::string_view path) const;
+        [[nodiscard]] bool ShouldExcludeComplexGrass(std::string_view path, std::uint32_t width, std::uint32_t height) const;
     };
 
     [[nodiscard]] std::string NormalizeTexturePath(std::string_view rawPath);

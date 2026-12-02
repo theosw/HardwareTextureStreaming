@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     HardwareTextureStreaming
-    VERSION 0.1.5
+    VERSION 0.1.6
     LANGUAGES C CXX
 )
 
@@ -36,6 +36,8 @@ add_library(HardwareTextureStreamingCore STATIC
     src/core/GpuMemory.h
     src/core/LoadPathCache.h
     src/core/LoadPathCache.cpp
+    src/core/SafeDetour.h
+    src/core/SafeDetour.cpp
     src/core/TexelDensity.h
     src/core/TexelDensity.cpp
     src/core/TilePool.h
@@ -166,6 +168,7 @@ if(STT_BUILD_TESTS)
     add_executable(HardwareTextureStreamingTests
         tests/DDSParserTests.cpp
         tests/LoadPathCacheTests.cpp
+        tests/SafeDetourTests.cpp
         tests/TexelDensityTests.cpp
         tests/TilePoolTests.cpp
         tests/ConfigTests.cpp

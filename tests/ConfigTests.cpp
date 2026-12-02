@@ -148,4 +148,14 @@ TEST_CASE("SaveConfigToFile round-trips runtime settings while preserving custom
     REQUIRE(reloaded.evictDelaySeconds == 12.5);
     REQUIRE_FALSE(reloaded.requireCtrlShift);
     REQUIRE(reloaded.IsExcludedPath("textures/mycustomfolder/sword.dds"));
+
+    // Complex Grass exclusion detection: \grass\, complexgrass, custom TESGrass folders, and 2:1 tall atlases.
+    stt::Config grassCfg{};
+    REQUIRE(grassCfg.ShouldExcludeComplexGrass("textures/landscape/grass/v_clover.dds", 1024, 1024));
+    REQUIRE(grassCfg.ShouldExcludeComplexGrass("textures/plants/complexgrass_fern.dds", 1024, 1024));
+    REQUIRE(grassCfg.ShouldExcludeComplexGrass("textures/folkvangr/fg_clover.dds", 1024, 2048)); // 2:1 tall atlas
+    REQUIRE_FALSE(grassCfg.ShouldExcludeComplexGrass("textures/architecture/whiterun/wrwall01.dds", 2048, 2048));
+    REQUIRE_FALSE(grassCfg.ShouldExcludeComplexGrass("textures/architecture/whiterun/wrbanner.dds", 2048, 1024)); // wide, not 2:1 tall
+    grassCfg.grassExclusionSubstrings.push_back("textures\\folkvangr\\");
+    REQUIRE(grassCfg.ShouldExcludeComplexGrass("textures/folkvangr/fg_clover_sq.dds", 1024, 1024));
 }

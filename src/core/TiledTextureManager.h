@@ -350,6 +350,7 @@ namespace stt
             float passMaxPriority = 0.0f;
             bool passPinnedFullRes = false;
             bool snapNextFade = false;
+            bool inFadeList = false;
             std::uint64_t pinnedLiveFrame = 0;
             bool seenThisPass = false;
             double lastNeededHighTime = 0.0;
@@ -411,8 +412,9 @@ namespace stt
             float priority,
             bool pinnedFullRes,
             bool streamingActive);
+        void MarkEntryFadingLocked(TiledTextureEntry& entry);
 
-        void ProcessDestroyedEntries();
+        void ProcessDestroyedEntries(bool fullSweep = false);
         bool DrainPendingInits();
         void ApplyCompletedReads(bool pinnedLiveOnly = false);
         void AdvanceMinLodFades(double deltaSeconds);
@@ -461,6 +463,13 @@ namespace stt
         std::atomic<std::uint32_t> m_cachedPoolUsedTiles{ 0 };
         std::unordered_map<std::uint64_t, std::unique_ptr<TiledTextureEntry>> m_entries;
         std::unordered_map<ID3D11Texture2D*, std::uint64_t> m_ptrToId;
+        std::vector<std::uint64_t> m_fadingEntryIds;
+        std::vector<std::uint64_t> m_destroyProbeIds;
+        std::size_t m_destroyProbeCursor = 0;
+        std::atomic<bool> m_readDispatchDirty{ true };
+        std::uint64_t m_nextReadRetryFrame = UINT64_MAX;
+        double m_lastEvictionEvalElapsed = -10.0;
+        bool m_evictionBacklog = false;
 
         mutable std::mutex m_pendingInitMutex;
         std::deque<PendingInit> m_pendingInits;

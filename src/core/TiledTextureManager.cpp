@@ -227,8 +227,15 @@ namespace stt
                 std::scoped_lock lk(m_entriesMutex);
                 m_entries.clear();
                 m_ptrToId.clear();
+                m_fadingEntryIds.clear();
+                m_destroyProbeIds.clear();
+                m_destroyProbeCursor = 0;
                 m_reservedInitTiles = 0;
             }
+            m_readDispatchDirty.store(true, std::memory_order_release);
+            m_nextReadRetryFrame = UINT64_MAX;
+            m_lastEvictionEvalElapsed = -10.0;
+            m_evictionBacklog = false;
             {
                 std::scoped_lock lk(m_pendingInitMutex);
                 m_pendingInits.clear();
@@ -385,9 +392,10 @@ namespace stt
             m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (!knownDdsPath.empty()) {
+        {
             std::scoped_lock cfgLk(m_entriesMutex);
-            if (m_config.IsExcludedPath(knownDdsPath)) {
+            if ((!knownDdsPath.empty() && m_config.IsExcludedPath(knownDdsPath)) ||
+                m_config.ShouldExcludeComplexGrass(knownDdsPath, desc->Width, desc->Height)) {
                 m_totalSkipped.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
@@ -991,7 +999,16 @@ namespace stt
         entry.currentMinLod = static_cast<float>(actualTopMip);
         entry.initializedOnGpu = true;
         m_context2->SetResourceMinLOD(entry.texture, entry.currentMinLod);
+        m_readDispatchDirty.store(true, std::memory_order_release);
         return true;
+    }
+
+    void TiledTextureManager::MarkEntryFadingLocked(TiledTextureEntry& entry)
+    {
+        if (!entry.inFadeList) {
+            entry.inFadeList = true;
+            m_fadingEntryIds.push_back(entry.id);
+        }
     }
 
     void TiledTextureManager::BindTexturePathLocked(TiledTextureEntry& entry, std::string_view rawDdsPath)
@@ -1019,17 +1036,21 @@ namespace stt
             }
             entry.ddsPath = std::move(normPath);
             ++entry.pathGeneration;
-            entry.excluded = m_config.IsExcludedPath(entry.ddsPath);
+            entry.excluded = m_config.IsExcludedPath(entry.ddsPath) ||
+                             m_config.IsGrassExclusionPath(entry.ddsPath);
             entry.ddsVerified = false;
             entry.ddsVerifyRequested = false;
             entry.ddsVerifyFailed = false;
             entry.readInFlight = false;
             entry.readFailureCount = 0;
             entry.nextRetryFrame = 0;
+            m_readDispatchDirty.store(true, std::memory_order_release);
             return;
         }
         entry.ddsPath = std::move(normPath);
-        entry.excluded = m_config.IsExcludedPath(entry.ddsPath);
+        entry.excluded = m_config.IsExcludedPath(entry.ddsPath) ||
+                         m_config.IsGrassExclusionPath(entry.ddsPath);
+        m_readDispatchDirty.store(true, std::memory_order_release);
         if (m_lateBoundLogCount < 12u) {
             ++m_lateBoundLogCount;
             spdlog::info(
@@ -1098,6 +1119,12 @@ namespace stt
             }
             if (desired < entry.targetMip) {
                 entry.targetMip = desired;
+                if (desired < entry.mappedTopMip) {
+                    m_readDispatchDirty.store(true, std::memory_order_release);
+                }
+            }
+            if (pinnedFullRes && entry.mappedTopMip > entry.minAllowedMip) {
+                m_readDispatchDirty.store(true, std::memory_order_release);
             }
             if (desired <= entry.mappedTopMip) {
                 entry.lastNeededHighTime = m_elapsedSeconds;
@@ -1247,25 +1274,28 @@ namespace stt
             e.passMaxPriority *= 0.5f;
         }
         m_lastPassPinnedCount.store(pinnedPreviewCount, std::memory_order_relaxed);
+        m_readDispatchDirty.store(true, std::memory_order_release);
 
         if (outSummary) {
             *outSummary = summary;
         }
     }
 
-    void TiledTextureManager::ProcessDestroyedEntries()
+    void TiledTextureManager::ProcessDestroyedEntries(bool fullSweep)
     {
         // Phase A: Probe strong texture references on the render thread. When public COM refcount
         // drops to 1, only TiledTextureEntry still holds it (Skyrim/caller released its reference).
         // Dropping textureRef here guarantees e.texture can NEVER become dangling mid-tick due to
         // an off-thread Release, while DestroySentinel keeps tiles alive until any SRVs/GPU work finish.
+        // Amortize large scenes (>512 tracked textures) at 512 probes/frame (~4-frame full cycle) so
+        // steady-state gameplay avoids ~3,800 COM AddRef/Release virtual calls every single frame.
+        constexpr std::size_t kMaxProbesPerFrame = 512u;
         std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> toRelease;
         {
             std::scoped_lock lk(m_entriesMutex);
-            for (auto& [id, entryPtr] : m_entries) {
-                auto& e = *entryPtr;
+            auto probeEntry = [&](std::uint64_t id, TiledTextureEntry& e) {
                 if (e.releasedByOwner || (!e.initializedOnGpu && !e.initAbandoned) || !e.textureRef) {
-                    continue;
+                    return;
                 }
                 e.textureRef->AddRef();
                 const ULONG rc = e.textureRef->Release();
@@ -1275,6 +1305,33 @@ namespace stt
                         m_ptrToId.erase(pit);
                     }
                     toRelease.push_back(std::move(e.textureRef));
+                }
+            };
+
+            if (fullSweep || m_entries.size() <= kMaxProbesPerFrame) {
+                for (auto& [id, entryPtr] : m_entries) {
+                    probeEntry(id, *entryPtr);
+                }
+                m_destroyProbeIds.clear();
+                m_destroyProbeCursor = 0;
+            } else {
+                if (m_destroyProbeCursor >= m_destroyProbeIds.size()) {
+                    m_destroyProbeIds.clear();
+                    m_destroyProbeIds.reserve(m_entries.size());
+                    for (const auto& [id, entryPtr] : m_entries) {
+                        if (!entryPtr->releasedByOwner && entryPtr->textureRef &&
+                            (entryPtr->initializedOnGpu || entryPtr->initAbandoned)) {
+                            m_destroyProbeIds.push_back(id);
+                        }
+                    }
+                    m_destroyProbeCursor = 0;
+                }
+                const std::size_t endIdx = std::min(m_destroyProbeCursor + kMaxProbesPerFrame, m_destroyProbeIds.size());
+                for (; m_destroyProbeCursor < endIdx; ++m_destroyProbeCursor) {
+                    const std::uint64_t id = m_destroyProbeIds[m_destroyProbeCursor];
+                    if (const auto it = m_entries.find(id); it != m_entries.end()) {
+                        probeEntry(id, *it->second);
+                    }
                 }
             }
         }
@@ -1480,6 +1537,9 @@ namespace stt
                 if (item.success) {
                     e.ddsHeader = std::move(item.verifiedHeader);
                     e.ddsVerified = true;
+                    if (e.targetMip < e.mappedTopMip) {
+                        m_readDispatchDirty.store(true, std::memory_order_release);
+                    }
                 } else {
                     e.ddsVerifyFailed = true;
                     e.ddsVerified = false;
@@ -1525,6 +1585,8 @@ namespace stt
                         // Permanently stop both future promotions AND future evictions so we never strand this texture coarse.
                         e.ddsVerifyFailed = true;
                         e.ddsVerified = false;
+                    } else if (e.nextRetryFrame < m_nextReadRetryFrame) {
+                        m_nextReadRetryFrame = e.nextRetryFrame;
                     }
                     if (m_readFailureLogCount < 10u) {
                         ++m_readFailureLogCount;
@@ -1608,9 +1670,14 @@ namespace stt
                     if (e.mappedTopMip <= e.minAllowedMip) {
                         e.snapNextFade = false;
                     }
+                } else if (e.currentMinLod > static_cast<float>(e.mappedTopMip)) {
+                    MarkEntryFadingLocked(e);
                 }
                 m_lastPromotionFrame = m_frameIndex;
                 m_totalPromotions.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (e.targetMip < e.mappedTopMip) {
+                m_readDispatchDirty.store(true, std::memory_order_release);
             }
         }
 
@@ -1638,9 +1705,24 @@ namespace stt
         const float maxStep = static_cast<float>(deltaSeconds) / fadeDurationSec;
 
         std::scoped_lock lk(m_entriesMutex);
-        for (auto& [id, entryPtr] : m_entries) {
-            auto& e = *entryPtr;
+        if (m_fadingEntryIds.empty()) {
+            return;
+        }
+
+        std::size_t i = 0;
+        while (i < m_fadingEntryIds.size()) {
+            const std::uint64_t id = m_fadingEntryIds[i];
+            const auto it = m_entries.find(id);
+            if (it == m_entries.end()) {
+                m_fadingEntryIds[i] = m_fadingEntryIds.back();
+                m_fadingEntryIds.pop_back();
+                continue;
+            }
+            auto& e = *it->second;
             if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu) {
+                e.inFadeList = false;
+                m_fadingEntryIds[i] = m_fadingEntryIds.back();
+                m_fadingEntryIds.pop_back();
                 continue;
             }
             const float goalLod = static_cast<float>(e.mappedTopMip);
@@ -1662,6 +1744,14 @@ namespace stt
                 m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
             } else if (e.snapNextFade && e.mappedTopMip <= e.minAllowedMip) {
                 e.snapNextFade = false;
+            }
+
+            if (e.currentMinLod <= goalLod) {
+                e.inFadeList = false;
+                m_fadingEntryIds[i] = m_fadingEntryIds.back();
+                m_fadingEntryIds.pop_back();
+            } else {
+                ++i;
             }
         }
     }
@@ -1707,6 +1797,9 @@ namespace stt
             return false;
         }
         entry.mappedTopMip = actualTopMip;
+        if (entry.currentMinLod > static_cast<float>(entry.mappedTopMip)) {
+            MarkEntryFadingLocked(entry);
+        }
         m_totalEvictions.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -1784,8 +1877,17 @@ namespace stt
         // In optional VRAM-reserve mode, pause cold distance-based evictions whenever free dedicated VRAM
         // is comfortably above the reserve (EvictColdestForTiles still protects the 3840 MiB tile pool cap).
         if (m_config.vramReserveMB > 0u && !m_vramReserveEngaged.load(std::memory_order_relaxed)) {
+            m_evictionBacklog = false;
             return;
         }
+
+        // Cold eviction delays are multi-second (default 8s); polling at 4 Hz (0.25s) avoids scanning
+        // thousands of entries every single frame while still draining multi-frame backlogs at full speed.
+        const double minEvalInterval = std::min(0.25, std::max(0.0, m_config.evictDelaySeconds * 0.25));
+        if (!m_evictionBacklog && (m_elapsedSeconds - m_lastEvictionEvalElapsed) < minEvalInterval) {
+            return;
+        }
+        m_lastEvictionEvalElapsed = m_elapsedSeconds;
 
         // Scale eviction delay by pool pressure: keep textures warm 2x longer when >50% of pool budget
         // is free, 1x at 75%, and tighten smoothly to 0.6x only above 90% usage.
@@ -1839,6 +1941,7 @@ namespace stt
                 }
             }
         }
+        m_evictionBacklog = (evictedThisFrame >= kMaxEvictionsPerFrame);
     }
 
     bool TiledTextureManager::EnsureCompactScratchBuffer(std::uint32_t neededTiles)
@@ -2180,6 +2283,10 @@ namespace stt
         m_vramReserveEngaged.store(nextEngaged, std::memory_order_release);
         if (nextEngaged != wasEngaged) {
             m_lastReserveStateChangeElapsed = m_elapsedSeconds;
+            if (nextEngaged) {
+                m_evictionBacklog = true;
+            }
+            m_readDispatchDirty.store(true, std::memory_order_release);
             if (snap.valid) {
                 constexpr double kMiB = 1024.0 * 1024.0;
                 spdlog::info(
@@ -2276,11 +2383,21 @@ namespace stt
             (!pinnedLiveOnly && m_ioPaused.load(std::memory_order_acquire))) {
             return;
         }
+        if (!pinnedLiveOnly &&
+            !m_readDispatchDirty.load(std::memory_order_acquire) &&
+            m_frameIndex < m_nextReadRetryFrame) {
+            return;
+        }
 
         std::vector<ReadRequest> toQueue;
         std::vector<std::uint64_t> urgentUpgradeIds;
         {
             std::scoped_lock lk(m_entriesMutex);
+            std::uint64_t earliestRetry = UINT64_MAX;
+            bool anyDeferredByPool = false;
+            if (!pinnedLiveOnly) {
+                m_readDispatchDirty.store(false, std::memory_order_relaxed);
+            }
             for (auto& [id, entryPtr] : m_entries) {
                 auto& e = *entryPtr;
                 if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu) {
@@ -2320,8 +2437,11 @@ namespace stt
                 // verify enough pool tiles are available for at least the next missing mip so reads don't loop.
                 if (e.ddsVerified && !e.ddsVerifyFailed && !e.readInFlight &&
                     e.targetMip < e.mappedTopMip &&
-                    e.readFailureCount < 3u &&
-                    m_frameIndex >= e.nextRetryFrame) {
+                    e.readFailureCount < 3u) {
+                    if (m_frameIndex < e.nextRetryFrame) {
+                        earliestRetry = std::min(earliestRetry, e.nextRetryFrame);
+                        continue;
+                    }
                     if (pinnedLiveOnly || !m_streamingEnabled.load(std::memory_order_relaxed)) {
                         const std::uint32_t nextMip = e.mappedTopMip - 1u;
                         std::uint32_t neededTiles = 1u;
@@ -2330,6 +2450,7 @@ namespace stt
                             neededTiles = t.WidthInTiles * t.HeightInTiles * std::max<UINT>(1u, t.DepthInTiles);
                         }
                         if (m_tilePool.AvailableTiles() < neededTiles) {
+                            anyDeferredByPool = true;
                             continue;
                         }
                     }
@@ -2348,6 +2469,12 @@ namespace stt
                     req.verifyHeaderOnly = false;
                     req.urgentPinned = pinnedLiveOnly;
                     toQueue.push_back(std::move(req));
+                }
+            }
+            if (!pinnedLiveOnly) {
+                m_nextReadRetryFrame = earliestRetry;
+                if (anyDeferredByPool) {
+                    m_readDispatchDirty.store(true, std::memory_order_release);
                 }
             }
         }
@@ -2395,6 +2522,7 @@ namespace stt
     {
         const bool prev = m_ioPaused.exchange(paused, std::memory_order_acq_rel);
         if (prev && !paused) {
+            m_readDispatchDirty.store(true, std::memory_order_release);
             std::scoped_lock lk(m_workerMutex);
             m_workerCv.notify_all();
         }
@@ -2490,6 +2618,9 @@ namespace stt
                             stillNeeded = true;
                         } else if (e.pathGeneration == req.pathGeneration) {
                             e.readInFlight = false;
+                            if (alive && e.targetMip < e.mappedTopMip) {
+                                m_readDispatchDirty.store(true, std::memory_order_release);
+                            }
                         }
                     }
                 }
@@ -2585,7 +2716,7 @@ namespace stt
 
         PollGpuFences();
         UpdateVramReserveState(/*forceQuery=*/false);
-        ProcessDestroyedEntries();
+        ProcessDestroyedEntries(/*fullSweep=*/false);
         // Only reclaim deferred tiles when BOTH kTileReclaimFenceFrames CPU frames have elapsed
         // AND the hardware D3D11_QUERY_EVENT issued after the unmap has retired on the GPU.
         const std::uint64_t safeReclaimFrame =
@@ -2594,7 +2725,7 @@ namespace stt
         if (DrainPendingInits()) {
             // Catch any ephemeral texture whose owner already released it before DrainPendingInits finished
             // so CompactTilePool cannot touch it later in the same tick.
-            ProcessDestroyedEntries();
+            ProcessDestroyedEntries(/*fullSweep=*/true);
         }
 
         // Only touch existing raw ID3D11Texture2D pointers (SetResourceMinLOD, UpdateTileMappings,
@@ -2658,6 +2789,7 @@ namespace stt
         m_config.vramRefillGapMB = newConfig.vramRefillGapMB;
         m_config.pin3DPreviewsFullRes = newConfig.pin3DPreviewsFullRes;
         m_config.exclusionSubstrings = newConfig.exclusionSubstrings;
+        m_config.grassExclusionSubstrings = newConfig.grassExclusionSubstrings;
         m_config.requireCtrlShift = newConfig.requireCtrlShift;
         m_config.toggleHotkey = newConfig.toggleHotkey;
         m_config.fadeTestHotkey = newConfig.fadeTestHotkey;
@@ -2670,7 +2802,8 @@ namespace stt
                 e.width, e.height, e.packedMipDesc.NumStandardMips, e.packedMipDesc.NumTilesForPackedMips);
             e.minAllowedMip = ComputeMinAllowedMip(e.width, e.height, e.alwaysResidentMip);
             if (!e.ddsPath.empty()) {
-                e.excluded = m_config.IsExcludedPath(e.ddsPath);
+                e.excluded = m_config.IsExcludedPath(e.ddsPath) ||
+                             m_config.IsGrassExclusionPath(e.ddsPath);
             }
             if (e.targetMip < e.minAllowedMip) {
                 e.targetMip = e.minAllowedMip;
@@ -2682,6 +2815,8 @@ namespace stt
         if (reserveSettingsChanged) {
             UpdateVramReserveState(/*forceQuery=*/true);
         }
+        m_evictionBacklog = true;
+        m_readDispatchDirty.store(true, std::memory_order_release);
     }
 
     void TiledTextureManager::SetStreamingEnabled(bool enabled)
@@ -2694,6 +2829,7 @@ namespace stt
                 ptr->targetMip = ptr->minAllowedMip;
                 ptr->lastNeededHighTime = m_elapsedSeconds;
             }
+            m_readDispatchDirty.store(true, std::memory_order_release);
         } else {
             // Drop any queued or already-completed full-res promotion reads left over from F10 PAUSED mode
             // and stop re-requesting full-res promotions until the next scene scan pass establishes real demand.
@@ -2766,6 +2902,9 @@ namespace stt
             // Start all textures visually soft at alwaysResidentMip and smoothly fade them back to mappedTopMip!
             e.currentMinLod = static_cast<float>(e.alwaysResidentMip);
             m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
+            if (e.currentMinLod > static_cast<float>(e.mappedTopMip)) {
+                MarkEntryFadingLocked(e);
+            }
         }
     }
 
