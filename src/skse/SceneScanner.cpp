@@ -15,6 +15,30 @@ namespace stt::skse
         constexpr std::size_t kMaxTexelFactorCacheEntries = 8192;
         constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
 
+        // Verified VR runtime-data offsets (matching upstream CharmedBaryon/CommonLibSSE-NG):
+        // In Skyrim VR 1.4.15, sizeof(BSGeometry) is 0x1A0 (not 0x198), shifting BSTriShape
+        // to +0x1A0 and BSMultiIndexTriShape / BSMultiStreamInstanceTriShape to +0x1A8.
+        // Using explicit RelocateMember helpers avoids depending on older CommonLibSSE-NG
+        // forks whose VR offsets are 8 bytes short (which landed additionalShaderProperty on
+        // the last float of materialProjection).
+        [[nodiscard]] const RE::BSTriShape::TRISHAPE_RUNTIME_DATA& GetTriShapeRuntimeDataSafe(
+            const RE::BSTriShape* tri) noexcept
+        {
+            return REL::RelocateMember<RE::BSTriShape::TRISHAPE_RUNTIME_DATA>(tri, 0x158, 0x1A0);
+        }
+
+        [[nodiscard]] const RE::BSMultiIndexTriShape::MULTI_INDEX_TRISHAPE_RUNTIME_DATA& GetMultiIndexRuntimeDataSafe(
+            const RE::BSMultiIndexTriShape* multi) noexcept
+        {
+            return REL::RelocateMember<RE::BSMultiIndexTriShape::MULTI_INDEX_TRISHAPE_RUNTIME_DATA>(multi, 0x160, 0x1A8);
+        }
+
+        [[nodiscard]] const RE::BSMultiStreamInstanceTriShape::MULTISTREAM_TRISHAPE_RUNTIME_DATA& GetMultiStreamRuntimeDataSafe(
+            const RE::BSMultiStreamInstanceTriShape* multi) noexcept
+        {
+            return REL::RelocateMember<RE::BSMultiStreamInstanceTriShape::MULTISTREAM_TRISHAPE_RUNTIME_DATA>(multi, 0x160, 0x1A8);
+        }
+
         bool IsReachableFrom(RE::NiAVObject* obj, RE::NiAVObject* ancestor) noexcept
         {
             if (!obj || !ancestor) {
@@ -609,7 +633,7 @@ namespace stt::skse
                         const auto& grd = geom->GetGeometryRuntimeData();
                         gatherUi3dProp(grd.shaderProperty.get());
                         if (auto* multi = geom->AsMultiIndexTriShape()) {
-                            const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+                            const auto& mrd = GetMultiIndexRuntimeDataSafe(multi);
                             if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
                                 gatherUi3dProp(mrd.additionalShaderProperty.get());
                             }
@@ -765,7 +789,7 @@ namespace stt::skse
                     const auto& grd = geom->GetGeometryRuntimeData();
                     gatherShaderProp(grd.shaderProperty.get());
                     if (auto* multi = geom->AsMultiIndexTriShape()) {
-                        const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+                        const auto& mrd = GetMultiIndexRuntimeDataSafe(multi);
                         if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
                             gatherShaderProp(mrd.additionalShaderProperty.get());
                         }
@@ -791,7 +815,7 @@ namespace stt::skse
             return 0.0f;
         }
         const auto& grd = geom->GetGeometryRuntimeData();
-        const auto& trd = tri->GetTrishapeRuntimeData();
+        const auto& trd = GetTriShapeRuntimeDataSafe(tri);
 
         RE::BSGraphics::TriShape* shapeData = grd.rendererData;
         RE::BSGraphics::VertexDesc fallbackDesc = grd.vertexDesc;
@@ -884,7 +908,7 @@ namespace stt::skse
 
         // Multi-index meshes (e.g. snow/moss/blended stone architecture) carry a second shader property.
         if (auto* multi = geom->AsMultiIndexTriShape()) {
-            const auto& mrd = multi->GetMultiIndexTrishapeRuntimeData();
+            const auto& mrd = GetMultiIndexRuntimeDataSafe(multi);
             if (mrd.additionalShaderProperty && mrd.additionalShaderProperty.get() != grd.shaderProperty.get()) {
                 GatherShaderPropertyTextures(mrd.additionalShaderProperty.get(), demand, m_stepBatch, pinnedFullRes, m_passTexSubmits);
             }
@@ -968,7 +992,7 @@ namespace stt::skse
             bool usedInstanceGroups = false;
             if (geom->GetType() == RE::BSGeometry::Type::kMultiStreamInstanceTriShape) {
                 auto* multi = static_cast<RE::BSMultiStreamInstanceTriShape*>(geom);
-                const auto& mrd = multi->GetMultiStreamTrishapeRuntimeData();
+                const auto& mrd = GetMultiStreamRuntimeDataSafe(multi);
                 if (!mrd.instanceGroups.empty()) {
                     bool anyVisible = false;
                     for (auto* grp : mrd.instanceGroups) {
