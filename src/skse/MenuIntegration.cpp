@@ -286,6 +286,14 @@ namespace stt::skse
             const auto cfg = GetRuntimeConfig();
             const auto compat = GetCoexistenceStatus();
 
+            if (compat.deviceMismatchSuspected) {
+                smf::PushStyleColorText(kColRed);
+                smf::TextWrapped(
+                    "WARNING: Attached D3D11 device has seen 0 textures while another device created textures. "
+                    "An overlay or graphics helper may have created an earlier device before Skyrim; check HardwareTextureStreaming.log.");
+                smf::PopStyleColor();
+                smf::Spacing();
+            }
             if (compat.spsTextureStreamActive) {
                 smf::PushStyleColorText(kColRed);
                 smf::TextWrapped(

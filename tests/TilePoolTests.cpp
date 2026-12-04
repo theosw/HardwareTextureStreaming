@@ -129,3 +129,38 @@ TEST_CASE("TilePool AllocateBelow and ShouldCompact enable tail eviction and shr
     REQUIRE(pool.GetStats().chunkCount == 1);
     REQUIRE(pool.GetStats().allocatedPoolTiles == 256);
 }
+
+TEST_CASE("TilePool growth cooldown expires via AdvanceFrame even with zero pending frees", "[tilepool]")
+{
+    stt::TilePool pool;
+    pool.Initialize(nullptr, nullptr, 64, 16); // 1024 budget tiles, 256 tiles per chunk
+    REQUIRE(pool.EffectiveBudgetTiles() == 1024);
+
+    // Commit chunk 0 (256 tiles).
+    auto a0 = pool.Allocate(256);
+    REQUIRE(a0.has_value());
+    REQUIRE(pool.GetStats().allocatedPoolTiles == 256);
+
+    // Simulate a transient ResizeTilePool OOM failure at render frame 10 with no pending frees.
+    pool.AdvanceFrame(10);
+    pool.SetFailResizeForTest(true);
+    auto failed = pool.Allocate(256);
+    REQUIRE_FALSE(failed.has_value());
+    REQUIRE(pool.EffectiveBudgetTiles() == 256); // Soft-capped at committed size
+
+    // Simulate GPU fence clock staying at 0 (because no frees are pending) while render frames advance.
+    pool.SetFailResizeForTest(false);
+    for (std::uint64_t f = 11; f < 130; ++f) {
+        pool.AdvanceFrame(f);
+        pool.Reclaim(0);
+    }
+    REQUIRE(pool.EffectiveBudgetTiles() == 256); // Still in 120-frame cooldown at frame 129
+
+    // Frame 130 (10 + 120): cooldown expires and pool can grow again without needing any prior eviction.
+    pool.AdvanceFrame(130);
+    pool.Reclaim(0);
+    REQUIRE(pool.EffectiveBudgetTiles() == 1024);
+    auto a1 = pool.Allocate(256);
+    REQUIRE(a1.has_value());
+    REQUIRE(pool.GetStats().allocatedPoolTiles == 512);
+}

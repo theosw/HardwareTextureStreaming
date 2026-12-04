@@ -388,7 +388,8 @@ namespace stt
         bool EvictColdestForTiles(
             std::uint32_t neededTiles,
             std::uint64_t excludeEntryId,
-            bool allowDuringLoading = false);
+            bool allowDuringLoading = false,
+            float maxVictimPriority = -1.0f);
         bool EnsureCompactScratchBuffer(std::uint32_t neededTiles);
         bool RelocateStandardMip(TiledTextureEntry& entry, std::uint32_t mipIndex, std::uint32_t targetEndTile);
         bool RelocatePackedTail(TiledTextureEntry& entry, std::uint32_t targetEndTile);

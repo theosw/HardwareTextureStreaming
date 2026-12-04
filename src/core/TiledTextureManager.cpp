@@ -1442,9 +1442,11 @@ namespace stt
 
                 if (!InitializeEntryOnGpu(entry, init)) {
                     // Never abandon a live tiled texture still owned by Skyrim (Tier 1 safety):
-                    // drop to the minimal always-resident floor, free discarded CPU mip buffers,
-                    // and keep retrying until tiles reclaim.
-                    if (init.initialTopMip < entry.alwaysResidentMip) {
+                    // if we have a verified DDS on disk/BSA to restore from later, drop to the
+                    // minimal always-resident floor and free discarded CPU mip buffers while waiting
+                    // for tiles to reclaim. Keep CPU mips intact for unverified textures so they are
+                    // never stranded coarse without a disk source.
+                    if (entry.ddsVerified && init.initialTopMip < entry.alwaysResidentMip) {
                         init.initialTopMip = entry.alwaysResidentMip;
                         std::erase_if(init.mips, [&](const InitialMipUpload& up) {
                             return up.mipIndex < init.initialTopMip;
@@ -1600,6 +1602,7 @@ namespace stt
             // Map & upload mips strictly contiguously from coarsest-needed (mappedTopMip - 1) up to finest-needed.
             std::uint32_t newTopMip = e.mappedTopMip;
             bool deferForPendingReclaim = false;
+            bool hitAllocationFailure = false;
             for (auto pit = item.payloads.rbegin(); pit != item.payloads.rend(); ++pit) {
                 const std::uint32_t mip = pit->mipIndex;
                 if (mip >= e.standardMips.size() || mip >= newTopMip) {
@@ -1613,9 +1616,11 @@ namespace stt
 
                 auto alloc = m_tilePool.Allocate(mipTiles);
                 if (!alloc && !pinnedLiveOnly) {
-                    // Only evict additional cold textures if pending GPU-fenced frees don't already cover mipTiles.
+                    // Only evict additional cold or strictly lower-priority textures if pending
+                    // GPU-fenced frees don't already cover mipTiles (prevents ping-pong thrashing
+                    // between equal/higher-priority visible textures on tight pools).
                     if (m_tilePool.GetStats().pendingFreeTiles < mipTiles) {
-                        if (EvictColdestForTiles(mipTiles, e.id)) {
+                        if (EvictColdestForTiles(mipTiles, e.id, /*allowDuringLoading=*/false, e.passMaxPriority)) {
                             alloc = m_tilePool.Allocate(mipTiles);
                         }
                     }
@@ -1628,6 +1633,8 @@ namespace stt
                         item.requeueCount < 24u) {
                         ++item.requeueCount;
                         deferForPendingReclaim = true;
+                    } else {
+                        hitAllocationFailure = true;
                     }
                     break;
                 }
@@ -1677,7 +1684,15 @@ namespace stt
                 m_totalPromotions.fetch_add(1, std::memory_order_relaxed);
             }
             if (e.targetMip < e.mappedTopMip) {
-                m_readDispatchDirty.store(true, std::memory_order_release);
+                if (hitAllocationFailure) {
+                    // Saturated pool with no evictable victims: back off before re-reading from disk
+                    // so we do not thrash disk I/O every frame while waiting for capacity to free up.
+                    constexpr std::uint64_t kPoolStarvedBackoffFrames = 45ull;
+                    e.nextRetryFrame = m_frameIndex + kPoolStarvedBackoffFrames;
+                    m_nextReadRetryFrame = std::min(m_nextReadRetryFrame, e.nextRetryFrame);
+                } else {
+                    m_readDispatchDirty.store(true, std::memory_order_release);
+                }
             }
         }
 
@@ -1807,7 +1822,8 @@ namespace stt
     bool TiledTextureManager::EvictColdestForTiles(
         std::uint32_t neededTiles,
         std::uint64_t excludeEntryId,
-        bool allowDuringLoading)
+        bool allowDuringLoading,
+        float maxVictimPriority)
     {
         if ((!allowDuringLoading && !m_allowExistingTextureOps.load(std::memory_order_acquire)) ||
             !m_streamingEnabled.load(std::memory_order_relaxed)) {
@@ -1839,6 +1855,13 @@ namespace stt
                 continue;
             }
             if (e.ddsVerifyFailed || (m_config.verifyDdsBeforeEvict && !e.ddsVerified)) {
+                continue;
+            }
+            // During promotions (maxVictimPriority >= 0), never evict a still-demanded texture
+            // whose priority is equal to or higher than the requester (prevents ping-pong thrashing).
+            if (maxVictimPriority >= 0.0f &&
+                e.targetMip <= e.mappedTopMip &&
+                e.passMaxPriority >= maxVictimPriority) {
                 continue;
             }
             candidates.push_back(Candidate{ &e, m_elapsedSeconds - e.lastNeededHighTime, e.passMaxPriority });
@@ -2717,8 +2740,9 @@ namespace stt
         PollGpuFences();
         UpdateVramReserveState(/*forceQuery=*/false);
         ProcessDestroyedEntries(/*fullSweep=*/false);
-        // Only reclaim deferred tiles when BOTH kTileReclaimFenceFrames CPU frames have elapsed
-        // AND the hardware D3D11_QUERY_EVENT issued after the unmap has retired on the GPU.
+        // Advance growth-cooldown clock on the real render-frame counter even when no GPU-fenced
+        // frees are pending, while still gating tile reclamation on BOTH CPU frames AND GPU event retirement.
+        m_tilePool.AdvanceFrame(m_frameIndex);
         const std::uint64_t safeReclaimFrame =
             std::min(m_frameIndex, m_gpuCompletedFrame + kTileReclaimFenceFrames);
         m_tilePool.Reclaim(safeReclaimFrame);
@@ -2899,8 +2923,11 @@ namespace stt
             if (e.releasedByOwner || e.destroyed.load(std::memory_order_acquire) || !e.initializedOnGpu || !e.texture) {
                 continue;
             }
-            // Start all textures visually soft at alwaysResidentMip and smoothly fade them back to mappedTopMip!
-            e.currentMinLod = static_cast<float>(e.alwaysResidentMip);
+            // Start all textures visually soft at the coarsest safely-mapped mip (>= mappedTopMip)
+            // and smoothly fade them back to mappedTopMip (never expose unmapped mips after live
+            // MinResidentDimension increases).
+            const std::uint32_t startMip = std::max(e.alwaysResidentMip, e.mappedTopMip);
+            e.currentMinLod = static_cast<float>(startMip);
             m_context2->SetResourceMinLOD(e.texture, e.currentMinLod);
             if (e.currentMinLod > static_cast<float>(e.mappedTopMip)) {
                 MarkEntryFadingLocked(e);

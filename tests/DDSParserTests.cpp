@@ -188,3 +188,17 @@ TEST_CASE("ParseDDSHeader and DiskDDSFileReader expand legacy 24-bit BGR DDS to 
 
     std::filesystem::remove_all(tempDir);
 }
+
+TEST_CASE("DDSParser rejects oversized dimensions above D3D11 16384 limit", "[dds]")
+{
+    auto hdr = stt::BuildDX10DDSHeader(1024, 1024, 1, DXGI_FORMAT_BC7_UNORM);
+    // Patch width & height to 65536 (would overflow 32-bit 24-bit slicePitch if accepted).
+    const std::uint32_t huge = 65536u;
+    std::memcpy(hdr.data() + 12, &huge, sizeof(huge)); // height
+    std::memcpy(hdr.data() + 16, &huge, sizeof(huge)); // width
+
+    std::string err;
+    const auto parsed = stt::ParseDDSHeader(hdr, &err);
+    REQUIRE_FALSE(parsed.has_value());
+    REQUIRE_FALSE(err.empty());
+}

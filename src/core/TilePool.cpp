@@ -27,8 +27,10 @@ namespace stt
         m_freeRanges.clear();
         m_deferredFrees.clear();
         m_softCapTiles = 0;
+        m_currentRenderFrame = 0;
         m_lastReclaimFrame = 0;
         m_growCooldownUntilFrame = 0;
+        m_failResizeForTest = false;
         m_poolTiles = 0;
         m_liveTiles = 0;
         m_pendingFreeTiles = 0;
@@ -37,6 +39,9 @@ namespace stt
 
     bool TilePool::ResizeBuffer(std::uint32_t newTiles)
     {
+        if (m_failResizeForTest) {
+            return false;
+        }
         if (!m_device) {
             return true; // CPU-only bookkeeping mode
         }
@@ -66,7 +71,7 @@ namespace stt
             // Cleared automatically after 120 frames so recovery can retry once VRAM pressure eases.
             if (m_poolTiles > 0) {
                 m_softCapTiles = m_poolTiles;
-                m_growCooldownUntilFrame = m_lastReclaimFrame + 120ull;
+                m_growCooldownUntilFrame = m_currentRenderFrame + 120ull;
             }
             return false;
         }
@@ -311,10 +316,23 @@ namespace stt
         m_deferredFrees.push_back(DeferredFree{ std::move(allocation), freeAfterFrame });
     }
 
+    void TilePool::AdvanceFrame(std::uint64_t renderFrame) noexcept
+    {
+        if (renderFrame > m_currentRenderFrame) {
+            m_currentRenderFrame = renderFrame;
+        }
+        if (m_softCapTiles > 0u && m_currentRenderFrame >= m_growCooldownUntilFrame) {
+            m_softCapTiles = 0;
+        }
+    }
+
     std::uint32_t TilePool::Reclaim(std::uint64_t currentFrame)
     {
         m_lastReclaimFrame = currentFrame;
-        if (m_softCapTiles > 0u && currentFrame >= m_growCooldownUntilFrame) {
+        if (currentFrame > m_currentRenderFrame) {
+            m_currentRenderFrame = currentFrame;
+        }
+        if (m_softCapTiles > 0u && m_currentRenderFrame >= m_growCooldownUntilFrame) {
             m_softCapTiles = 0;
         }
         std::uint32_t reclaimed = 0;

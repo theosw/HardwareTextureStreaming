@@ -3,6 +3,7 @@
 #include "core/TexelDensity.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -326,5 +327,92 @@ namespace stt
         Vec3 m_lastFwd{};
         double m_lastCompletedSec = 0.0;
         bool m_hasLastPose = false;
+    };
+
+    // Adaptive outside-lock yield controller for Skyrim's dedicated loading render thread.
+    // While Renderer::End holds g_renderFrameMutex (required for NVIDIA nvwgf2umx driver
+    // thread-safety and Tier-1 deferred-init invariants), framerate limiters such as
+    // SSEDisplayTweaks (LoadingScreenFramerateLimit = 60, FramerateLimitMode = 0) or VSync
+    // can sleep ~15 ms per 16.67 ms frame *inside* Renderer::End, starving background texture
+    // loaders waiting on g_renderFrameMutex.
+    // This controller shifts most of that idle pacing wait to *after* g_renderFrameMutex is
+    // released, leaving a ~2.5 ms safety margin inside Renderer::End so frame pacing / vblank
+    // is unaffected while loaders run freely for ~75-80% of wall time.
+    class LoadingFrameYieldController
+    {
+    public:
+        static constexpr double kTargetEndMs = 2.5;
+        static constexpr double kHighThresholdMs = 3.2;
+        static constexpr double kLowThresholdMs = 1.5;
+        static constexpr double kSafetyMarginMs = 3.5;
+        static constexpr double kMaxOutsideSleepMs = 24.0;
+        static constexpr double kOutlierEndMs = 35.0;
+        static constexpr double kOutlierFrameMs = 40.0;
+        static constexpr double kUncappedFloorMs = 4.0;
+        static constexpr double kUncappedNonSleepMs = 2.5;
+        static constexpr double kUncappedMaxTotalFrameMs = 8.0;
+        static constexpr double kRampGain = 0.75;
+
+        [[nodiscard]] std::uint32_t OnLoadingFrameEnd(
+            double endDurationMs,
+            double totalFrameMs,
+            bool loadersActive) noexcept
+        {
+            if (!loadersActive) {
+                m_outsideSleepMs = 0.0;
+                return 0u;
+            }
+
+            if (endDurationMs < 0.0) {
+                endDurationMs = 0.0;
+            }
+            if (totalFrameMs < 0.0) {
+                totalFrameMs = 0.0;
+            }
+
+            // Ignore outlier stall frames (e.g. shader compilation or missed vblank):
+            // do not ramp sleep upward and do not add extra sleep right after a stall.
+            if (endDurationMs > kOutlierEndMs || totalFrameMs > kOutlierFrameMs) {
+                return 0u;
+            }
+
+            const double maxSafe = (totalFrameMs > 0.0)
+                ? std::clamp(totalFrameMs - kSafetyMarginMs, 0.0, kMaxOutsideSleepMs)
+                : kMaxOutsideSleepMs;
+
+            if (endDurationMs > kHighThresholdMs) {
+                const double next = m_outsideSleepMs + (endDurationMs - kTargetEndMs) * kRampGain;
+                m_outsideSleepMs = std::clamp(next, 0.0, maxSafe);
+            } else if (endDurationMs < kLowThresholdMs) {
+                const double nonSleepMs = totalFrameMs - m_outsideSleepMs;
+                const bool uncappedHighFps =
+                    totalFrameMs > 0.0 &&
+                    totalFrameMs < kUncappedMaxTotalFrameMs &&
+                    nonSleepMs < kUncappedNonSleepMs;
+                if (uncappedHighFps) {
+                    m_outsideSleepMs = std::max(m_outsideSleepMs, kUncappedFloorMs);
+                } else if (m_outsideSleepMs > 0.0) {
+                    const double backoff = std::max(1.0, 2.0 - endDurationMs);
+                    m_outsideSleepMs = std::max(0.0, m_outsideSleepMs - backoff);
+                }
+            } else if (m_outsideSleepMs > maxSafe) {
+                m_outsideSleepMs = maxSafe;
+            }
+
+            return static_cast<std::uint32_t>(std::floor(m_outsideSleepMs));
+        }
+
+        void Reset() noexcept
+        {
+            m_outsideSleepMs = 0.0;
+        }
+
+        [[nodiscard]] double CurrentOutsideSleepMs() const noexcept
+        {
+            return m_outsideSleepMs;
+        }
+
+    private:
+        double m_outsideSleepMs = 0.0;
     };
 }

@@ -1,5 +1,6 @@
 #include "skse/D3D11Hooks.h"
 
+#include "core/FastPtrTable.h"
 #include "core/SafeDetour.h"
 #include "core/TiledTextureManager.h"
 #include "skse/BSResourceHooks.h"
@@ -35,8 +36,17 @@ namespace stt::skse
         std::recursive_timed_mutex g_renderFrameMutex;
         thread_local bool t_holdsRenderFrameLock = false;
         std::atomic<std::uint32_t> g_frameLockWaiters{ 0 };
+        std::atomic<std::uint64_t> g_lastLoaderLockTouchMs{ 0 };
+        LoadingFrameYieldController g_loadingYieldController{};
+        std::chrono::steady_clock::time_point g_lastLoadingEndTime{};
         std::atomic<std::uint64_t> g_createFrameLockTimeouts{ 0 };
         std::atomic<std::uint64_t> g_serializedOutOfFrameFlushes{ 0 };
+        std::atomic<std::uint64_t> g_attachedDeviceCreates{ 0 };
+        std::atomic<std::uint64_t> g_otherDeviceCreates{ 0 };
+        std::atomic<bool> g_deviceMismatchLogged{ false };
+        std::mutex g_coexistenceCacheMutex;
+        CoexistenceStatus g_cachedCoexistence{};
+        std::chrono::steady_clock::time_point g_coexistenceCachedAt{};
 
         std::uint32_t g_mainThreadId = 0;
         std::atomic<std::uint32_t> g_lastRenderThreadId{ 0 };
@@ -478,7 +488,11 @@ namespace stt::skse
 
         struct ScopedFrameLockWaiter
         {
-            ScopedFrameLockWaiter() noexcept { g_frameLockWaiters.fetch_add(1, std::memory_order_acq_rel); }
+            ScopedFrameLockWaiter() noexcept
+            {
+                g_lastLoaderLockTouchMs.store(::GetTickCount64(), std::memory_order_relaxed);
+                g_frameLockWaiters.fetch_add(1, std::memory_order_acq_rel);
+            }
             ~ScopedFrameLockWaiter() noexcept { g_frameLockWaiters.fetch_sub(1, std::memory_order_acq_rel); }
         };
 
@@ -526,6 +540,14 @@ namespace stt::skse
             ID3D11Texture2D** ppTexture2D)
         {
             const auto origFn = g_origCreateTexture2D.load(std::memory_order_acquire);
+            const auto* attachedDev = g_attachedDevice.load(std::memory_order_acquire);
+            if (attachedDev != nullptr) {
+                if (device == attachedDev) {
+                    g_attachedDeviceCreates.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_otherDeviceCreates.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             const std::uint32_t curTid = ::GetCurrentThreadId();
             const bool onLoadingRenderThread =
                 (curTid != 0 && curTid == g_loadingRenderThreadId.load(std::memory_order_relaxed));
@@ -615,10 +637,9 @@ namespace stt::skse
                 return;
             }
             if (!g_rendererBeginHooked || !g_rendererEndHooked) {
-                logger::error("[D3D11Hooks] BSGraphics::Renderer::Begin/End hooks incomplete (begin={}, end={}); refusing to enable deferred tiled creations",
+                logger::error("[D3D11Hooks] BSGraphics::Renderer::Begin/End hooks incomplete (begin={}, end={}); deferring device attach",
                     g_rendererBeginHooked, g_rendererEndHooked);
                 g_acceptTiledCreations.store(false, std::memory_order_release);
-                g_deviceAttached = true;
                 return;
             }
 
@@ -1023,6 +1044,15 @@ namespace stt::skse
                     if (!g_wasScanningAllowed) {
                         logger::info("[D3D11Hooks] Gameplay settled on main thread {} (fader={}); enabling scene scanner and async I/O", tid, faderOpen);
                         g_wasScanningAllowed = true;
+                        const auto attachedCnt = g_attachedDeviceCreates.load(std::memory_order_relaxed);
+                        const auto otherCnt = g_otherDeviceCreates.load(std::memory_order_relaxed);
+                        if (attachedCnt == 0u && otherCnt >= 8u &&
+                            !g_deviceMismatchLogged.exchange(true, std::memory_order_acq_rel)) {
+                            logger::error(
+                                "[D3D11Hooks] Attached D3D11 device observed 0 CreateTexture2D calls while another device observed {} calls "
+                                "(an overlay or helper may have created an earlier D3D11 device before Skyrim); streaming may be inactive.",
+                                otherCnt);
+                        }
                     }
                     g_manager.SetAllowExistingTextureOps(true);
                     g_manager.SetAllowPinnedPromotionsOnly(false);
@@ -1040,15 +1070,51 @@ namespace stt::skse
 
         void hk_RendererEnd(RE::BSGraphics::Renderer* renderer)
         {
+            const bool onLoadingThread =
+                t_holdsRenderFrameLock &&
+                g_mainThreadId != 0 &&
+                ::GetCurrentThreadId() != g_mainThreadId;
+
+            std::chrono::steady_clock::time_point tEnd0{};
+            if (onLoadingThread) {
+                tEnd0 = std::chrono::steady_clock::now();
+            }
+
             g_origRendererEnd(renderer);
 
             if (t_holdsRenderFrameLock) {
+                std::uint32_t sleepMs = 0u;
+                if (onLoadingThread) {
+                    const auto tEnd1 = std::chrono::steady_clock::now();
+                    const double endMs = std::chrono::duration<double, std::milli>(tEnd1 - tEnd0).count();
+                    double totalFrameMs = 0.0;
+                    if (g_lastLoadingEndTime.time_since_epoch().count() != 0) {
+                        totalFrameMs = std::chrono::duration<double, std::milli>(tEnd1 - g_lastLoadingEndTime).count();
+                    }
+                    g_lastLoadingEndTime = tEnd1;
+
+                    constexpr std::uint64_t kLoaderActivityWindowMs = 250u;
+                    const std::uint64_t nowTickMs = ::GetTickCount64();
+                    const std::uint64_t lastTouchMs = g_lastLoaderLockTouchMs.load(std::memory_order_relaxed);
+                    const bool loadersActive =
+                        (g_frameLockWaiters.load(std::memory_order_acquire) > 0u) ||
+                        (lastTouchMs != 0u && nowTickMs >= lastTouchMs && (nowTickMs - lastTouchMs) <= kLoaderActivityWindowMs);
+                    sleepMs = g_loadingYieldController.OnLoadingFrameEnd(endMs, totalFrameMs, loadersActive);
+                } else {
+                    g_loadingYieldController.Reset();
+                    g_lastLoadingEndTime = {};
+                }
+
                 t_holdsRenderFrameLock = false;
                 g_renderFrameMutex.unlock();
-                // Prevent lock barging: if a background texture loader is waiting for the ~10 us
-                // CreateTexture2D / PendingInit commit window, yield the quantum so it slips in
-                // cleanly before the next Renderer::Begin re-acquires g_renderFrameMutex.
-                if (g_frameLockWaiters.load(std::memory_order_acquire) > 0u) {
+
+                // On Skyrim's dedicated loading render thread, shift most of any Present /
+                // framerate-limiter pacing sleep outside g_renderFrameMutex so async texture
+                // loaders aren't starved for ~15ms per 60Hz loading frame. On the main thread
+                // (or when sleepMs == 0), only yield the quantum if a loader is actively waiting.
+                if (sleepMs > 0u) {
+                    ::Sleep(sleepMs);
+                } else if (g_frameLockWaiters.load(std::memory_order_acquire) > 0u) {
                     ::SwitchToThread();
                 }
             }
@@ -1301,7 +1367,21 @@ namespace stt::skse
 
     CoexistenceStatus GetCoexistenceStatus()
     {
-        return DetectCoexistenceStatus();
+        CoexistenceStatus status{};
+        {
+            std::scoped_lock lk(g_coexistenceCacheMutex);
+            const auto now = std::chrono::steady_clock::now();
+            if (g_coexistenceCachedAt.time_since_epoch().count() == 0 ||
+                (now - g_coexistenceCachedAt) >= std::chrono::seconds(5)) {
+                g_cachedCoexistence = DetectCoexistenceStatus();
+                g_coexistenceCachedAt = now;
+            }
+            status = g_cachedCoexistence;
+        }
+        const auto attachedCnt = g_attachedDeviceCreates.load(std::memory_order_relaxed);
+        const auto otherCnt = g_otherDeviceCreates.load(std::memory_order_relaxed);
+        status.deviceMismatchSuspected = (attachedCnt == 0u && otherCnt >= 8u);
+        return status;
     }
 
     Config GetRuntimeConfig()

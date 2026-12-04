@@ -23,6 +23,7 @@ namespace stt::skse
         bool spsTextureStreamActive = false;
         bool textureDownscalerLoaded = false;
         bool hitchHunterLoaded = false;
+        bool deviceMismatchSuspected = false;
     };
 
     // Installs D3D11CreateDeviceAndSwapChain pass-through hook (kPostLoad),

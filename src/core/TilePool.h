@@ -80,7 +80,14 @@ namespace stt
         [[nodiscard]] std::optional<TileAllocation> AllocateBelow(std::uint32_t tileCount, std::uint32_t maxEndTile);
         void FreeImmediate(const TileAllocation& allocation);
         void ScheduleFree(TileAllocation allocation, std::uint64_t freeAfterFrame);
+        // Advances the render-frame clock used for growth-cooldown expiration independently of
+        // GPU fence reclamation (so a transient ResizeTilePool failure still recovers after 120
+        // frames even when no deferred frees are pending).
+        void AdvanceFrame(std::uint64_t renderFrame) noexcept;
         std::uint32_t Reclaim(std::uint64_t currentFrame);
+
+        // Test hook for simulating ResizeTilePool OOM failure in CPU-only unit tests.
+        void SetFailResizeForTest(bool fail) noexcept { m_failResizeForTest = fail; }
 
         // Returns true when pool size exceeds live usage + headroom by at least minSlackChunks,
         // and outputs the target watermark below which tail allocations should be relocated.
@@ -126,8 +133,10 @@ namespace stt
         Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
         std::uint32_t m_budgetTiles = 0;
         std::uint32_t m_softCapTiles = 0; // Set to m_poolTiles after a ResizeTilePool failure until cooldown expires
+        std::uint64_t m_currentRenderFrame = 0;
         std::uint64_t m_lastReclaimFrame = 0;
         std::uint64_t m_growCooldownUntilFrame = 0;
+        bool m_failResizeForTest = false;
         std::uint32_t m_chunkTiles = 1024; // 64 MiB default
         std::uint32_t m_poolTiles = 0;
         std::uint32_t m_liveTiles = 0;

@@ -247,3 +247,96 @@ TEST_CASE("ScanIdleThrottle skips redundant passes when stationary and wakes on 
     throttle.Reset();
     REQUIRE(throttle.ShouldStartPass(cam, 10.05, false));
 }
+
+TEST_CASE("LoadingFrameYieldController adapts to 60 FPS cap, 144 Hz VSync, uncapped loads, stalls, and idle", "[loading_yield]")
+{
+    SECTION("60 FPS capped loading screen converges to 12..13 ms outside sleep without overshooting vblank")
+    {
+        stt::LoadingFrameYieldController ctrl;
+        constexpr double kPeriodMs = 16.67;
+        constexpr double kPreEndWorkMs = 1.0;
+        std::uint32_t prevSleepMs = 0u;
+        double lastEndMs = 0.0;
+
+        for (int frame = 0; frame < 12; ++frame) {
+            const double totalFrameMs = (frame == 0) ? 0.0 : kPeriodMs;
+            const double endMs = std::max(0.2, kPeriodMs - static_cast<double>(prevSleepMs) - kPreEndWorkMs);
+            lastEndMs = endMs;
+            prevSleepMs = ctrl.OnLoadingFrameEnd(endMs, totalFrameMs, true);
+            REQUIRE(prevSleepMs <= 13u);
+        }
+
+        REQUIRE(prevSleepMs >= 12u);
+        REQUIRE(prevSleepMs <= 13u);
+        REQUIRE(lastEndMs >= 2.0);
+        REQUIRE(lastEndMs <= 4.0);
+
+        // Immediately drops to 0 when loaders go idle.
+        REQUIRE(ctrl.OnLoadingFrameEnd(3.0, kPeriodMs, false) == 0u);
+        REQUIRE(ctrl.CurrentOutsideSleepMs() == Catch::Approx(0.0));
+    }
+
+    SECTION("144 Hz VSync stays within safety margin and backs off when end margin shrinks")
+    {
+        stt::LoadingFrameYieldController ctrl;
+        constexpr double kPeriodMs = 6.94;
+        constexpr double kPreEndWorkMs = 1.0;
+        std::uint32_t prevSleepMs = 0u;
+
+        for (int frame = 0; frame < 10; ++frame) {
+            const double totalFrameMs = (frame == 0) ? 0.0 : kPeriodMs;
+            const double endMs = std::max(0.2, kPeriodMs - static_cast<double>(prevSleepMs) - kPreEndWorkMs);
+            prevSleepMs = ctrl.OnLoadingFrameEnd(endMs, totalFrameMs, true);
+            REQUIRE(prevSleepMs <= 3u);
+        }
+
+        REQUIRE(prevSleepMs == 3u);
+
+        // Simulated heavier GPU work leaves only 1.1 ms inside Renderer::End -> immediate backoff.
+        const std::uint32_t backedOff = ctrl.OnLoadingFrameEnd(1.1, kPeriodMs, true);
+        REQUIRE(backedOff < prevSleepMs);
+    }
+
+    SECTION("Uncapped high-FPS loading screen applies 4 ms yield floor while loaders are active")
+    {
+        stt::LoadingFrameYieldController ctrl;
+        // Frame 0 has unknown totalFrameMs (0.0); frame 1 observes 1.5 ms frame -> engages 4 ms floor.
+        REQUIRE(ctrl.OnLoadingFrameEnd(0.5, 0.0, true) == 0u);
+        const std::uint32_t sleep1 = ctrl.OnLoadingFrameEnd(0.5, 1.5, true);
+        REQUIRE(sleep1 == 4u);
+        // Steady state with 4 ms sleep + 1.5 ms active work = 5.5 ms total frame keeps the 4 ms floor.
+        const std::uint32_t sleep2 = ctrl.OnLoadingFrameEnd(0.5, 5.5, true);
+        REQUIRE(sleep2 == 4u);
+    }
+
+    SECTION("Outlier stall frames are ignored without ramping sleep")
+    {
+        stt::LoadingFrameYieldController ctrl;
+        REQUIRE(ctrl.OnLoadingFrameEnd(50.0, 55.0, true) == 0u);
+        REQUIRE(ctrl.CurrentOutsideSleepMs() == Catch::Approx(0.0));
+
+        // Establish steady-state sleep, then inject a 50 ms shader-compile stall:
+        // returns 0 for that stall frame without inflating stored sleep.
+        (void)ctrl.OnLoadingFrameEnd(15.6, 16.67, true);
+        const double beforeStall = ctrl.CurrentOutsideSleepMs();
+        REQUIRE(beforeStall > 8.0);
+        REQUIRE(ctrl.OnLoadingFrameEnd(50.0, 60.0, true) == 0u);
+        REQUIRE(ctrl.CurrentOutsideSleepMs() == Catch::Approx(beforeStall));
+
+        ctrl.Reset();
+        REQUIRE(ctrl.CurrentOutsideSleepMs() == Catch::Approx(0.0));
+    }
+
+    SECTION("30 FPS cap clamps safely at 24 ms max outside sleep")
+    {
+        stt::LoadingFrameYieldController ctrl;
+        std::uint32_t sleepMs = 0u;
+        for (int frame = 0; frame < 8; ++frame) {
+            const double totalFrameMs = (frame == 0) ? 0.0 : 33.33;
+            const double endMs = std::max(0.2, 33.33 - static_cast<double>(sleepMs) - 1.0);
+            sleepMs = ctrl.OnLoadingFrameEnd(endMs, totalFrameMs, true);
+            REQUIRE(sleepMs <= 24u);
+        }
+        REQUIRE(sleepMs == 24u);
+    }
+}

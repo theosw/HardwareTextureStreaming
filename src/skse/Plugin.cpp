@@ -12,8 +12,10 @@ namespace
     {
         if (lvl == "trace") return spdlog::level::trace;
         if (lvl == "debug") return spdlog::level::debug;
-        if (lvl == "warn") return spdlog::level::warn;
+        if (lvl == "warn" || lvl == "warning") return spdlog::level::warn;
         if (lvl == "error") return spdlog::level::err;
+        if (lvl == "critical") return spdlog::level::critical;
+        if (lvl == "off") return spdlog::level::off;
         return spdlog::level::info;
     }
 

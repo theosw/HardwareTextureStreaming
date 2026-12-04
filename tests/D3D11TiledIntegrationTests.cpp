@@ -2007,4 +2007,177 @@ void main(uint3 id : SV_DispatchThreadID)
             runComplexGrassCheck(dev110.Get(), ctx110.Get());
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Part I: Regression checks for 0.1.9 hardening
+    //   1. TriggerFadeTestSweep never clamps MinLOD below mappedTopMip after live
+    //      MinResidentDimension increase (would otherwise expose unmapped mips).
+    //   2. On a saturated pool, a lower-priority promotion never evicts a still-demanded
+    //      higher-priority texture and backs off instead of re-reading every frame.
+    // -----------------------------------------------------------------------
+    {
+        stt::Config cfg{};
+        cfg.poolBudgetMB = 16; // Tight 16 MiB pool (256 tiles)
+        cfg.chunkSizeMB = 16;
+        cfg.minResidentDimension = 256;
+        cfg.fadeDurationMs = 200.0f;
+        cfg.evictDelaySeconds = 10.0f;
+        cfg.workerThreads = 1;
+        cfg.enableCompaction = false;
+
+        // 2048x2048 R8G8B8A8_UNORM: Mip 0 alone is 16 MiB (256 tiles), Mip 1 is 4 MiB (64 tiles),
+        // Mip 2 is 1 MiB (16 tiles), Mip 3 (256x256) is 4 tiles.
+        constexpr UINT kBigW = 2048;
+        constexpr UINT kBigH = 2048;
+        constexpr UINT kBigMips = 12;
+        const auto bigHdrBytes = stt::BuildDX10DDSHeader(kBigW, kBigH, kBigMips, DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto bigParsed = stt::ParseDDSHeader(bigHdrBytes);
+        REQUIRE(bigParsed.has_value());
+
+        std::vector<std::vector<std::uint8_t>> bigMipBufs(kBigMips);
+        std::vector<D3D11_SUBRESOURCE_DATA> bigSubs(kBigMips);
+        for (UINT m = 0; m < kBigMips; ++m) {
+            const auto& ml = bigParsed->mips[m];
+            bigMipBufs[m].assign(static_cast<std::size_t>(ml.byteSize), static_cast<std::uint8_t>(0x30 + m));
+            bigSubs[m].pSysMem = bigMipBufs[m].data();
+            bigSubs[m].SysMemPitch = ml.rowPitch;
+            bigSubs[m].SysMemSlicePitch = ml.slicePitch;
+        }
+
+        class CountingMemoryReader final : public stt::IDDSFileReader
+        {
+        public:
+            CountingMemoryReader(stt::DDSHeaderInfo hdr, std::vector<std::vector<std::uint8_t>> mips)
+                : m_hdr(std::move(hdr)), m_mips(std::move(mips))
+            {}
+            std::optional<stt::DDSHeaderInfo> ReadHeader(std::string_view, std::string*) override
+            {
+                return m_hdr;
+            }
+            bool ReadMips(
+                std::string_view path,
+                const stt::DDSHeaderInfo& hdr,
+                std::uint32_t firstMip,
+                std::uint32_t lastMip,
+                std::vector<stt::ReadMipPayload>& outPayloads,
+                std::string*) override
+            {
+                if (path.find("lowprio") != std::string_view::npos) {
+                    lowPrioReads.fetch_add(1, std::memory_order_relaxed);
+                }
+                outPayloads.clear();
+                for (std::uint32_t m = firstMip; m <= lastMip && m < m_mips.size(); ++m) {
+                    stt::ReadMipPayload p{};
+                    p.mipIndex = m;
+                    p.rowPitch = hdr.mips[m].rowPitch;
+                    p.slicePitch = hdr.mips[m].slicePitch;
+                    p.bytes = m_mips[m];
+                    outPayloads.push_back(std::move(p));
+                }
+                return true;
+            }
+            std::atomic<std::uint32_t> lowPrioReads{ 0 };
+        private:
+            stt::DDSHeaderInfo m_hdr;
+            std::vector<std::vector<std::uint8_t>> m_mips;
+        };
+
+        auto countingReader = std::make_shared<CountingMemoryReader>(*bigParsed, bigMipBufs);
+        stt::TiledTextureManager manager;
+        REQUIRE(manager.Initialize(device.Get(), context.Get(), cfg, countingReader));
+        manager.SetDeferAllGpuInits(false);
+        manager.SetAllowExistingTextureOps(true);
+        manager.SetIoPaused(false);
+
+        D3D11_TEXTURE2D_DESC bigDesc{};
+        bigDesc.Width = kBigW;
+        bigDesc.Height = kBigH;
+        bigDesc.MipLevels = kBigMips;
+        bigDesc.ArraySize = 1;
+        bigDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        bigDesc.SampleDesc.Count = 1;
+        bigDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        bigDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        // 1. Fade-test sweep clamp check: start texA load-capped at 256px (mip 3),
+        //    raise MinResidentDimension to 1024px (alwaysResidentMip = 1) live, then trigger Fade Test.
+        ComPtr<ID3D11Texture2D> texA;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &bigDesc, bigSubs.data(), &texA,
+            "textures\\architecture\\highprio.dds", &*bigParsed));
+        const auto mappedBefore = manager.GetTextureMappedTopMip(texA.Get());
+        REQUIRE(mappedBefore.has_value());
+        REQUIRE(*mappedBefore == 3u);
+
+        stt::Config raisedCfg = cfg;
+        raisedCfg.minResidentDimension = 1024;
+        manager.ApplyRuntimeConfig(raisedCfg);
+        manager.TriggerFadeTestSweep();
+        const auto lodAfterFadeTest = manager.GetTextureCurrentMinLod(texA.Get());
+        REQUIRE(lodAfterFadeTest.has_value());
+        REQUIRE(*lodAfterFadeTest >= static_cast<float>(*mappedBefore)); // Never expose unmapped mips 1..2!
+
+        // Restore MinResidentDimension = 256 for tight-pool priority test.
+        manager.ApplyRuntimeConfig(cfg);
+
+        // 2. Priority victim filter + saturated-pool backoff:
+        //    Create texB (low priority), promote texA (high priority) to Mip 1 (uses ~64+16+4+tail = ~86 tiles),
+        //    then create 2 more high-priority textures promoted to Mip 1 to saturate the 256-tile pool,
+        //    and verify texB (lower priority) neither evicts texA nor spams ReadMips every frame.
+        ComPtr<ID3D11Texture2D> texA2;
+        ComPtr<ID3D11Texture2D> texA3;
+        ComPtr<ID3D11Texture2D> texB;
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &bigDesc, bigSubs.data(), &texA2,
+            "textures\\architecture\\highprio2.dds", &*bigParsed));
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &bigDesc, bigSubs.data(), &texA3,
+            "textures\\architecture\\highprio3.dds", &*bigParsed));
+        REQUIRE(manager.TryCreateTiledTexture(
+            &DirectCreateTexture2D, device.Get(), &bigDesc, bigSubs.data(), &texB,
+            "textures\\architecture\\lowprio.dds", &*bigParsed));
+
+        // Drive high-priority demand: texA & texA2 to Mip 1 (2 * 85 = 170 tiles) and texA3 to Mip 2 (21 tiles).
+        // Together with texB's 5-tile floor = 196 tiles used out of 256, leaving 60 free tiles.
+        for (int frame = 0; frame < 60; ++frame) {
+            manager.RecordDemand(texA.Get(), 1100.0f, 5000.0f);
+            manager.RecordDemand(texA2.Get(), 1100.0f, 5000.0f);
+            manager.RecordDemand(texA3.Get(), 550.0f, 5000.0f);
+            manager.EndSceneScanPass();
+            manager.TickRenderThread(1.0 / 60.0);
+            if (*manager.GetTextureMappedTopMip(texA.Get()) <= 1u &&
+                *manager.GetTextureMappedTopMip(texA2.Get()) <= 1u &&
+                *manager.GetTextureMappedTopMip(texA3.Get()) <= 2u) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(*manager.GetTextureMappedTopMip(texA.Get()) <= 1u);
+        REQUIRE(*manager.GetTextureMappedTopMip(texA2.Get()) <= 1u);
+        REQUIRE(*manager.GetTextureMappedTopMip(texA3.Get()) <= 2u);
+
+        // Now texB asks for Mip 1 (Mip 2 = 16 tiles fits -> 44 tiles left; Mip 1 = 64 tiles cannot fit!)
+        // with LOWER priority (500 vs 5000) on the saturated 256-tile pool.
+        // Run 25 frames: texA/A2/A3 must NOT be evicted, and texB must back off (<= 2 reads, not 25!).
+        for (int frame = 0; frame < 25; ++frame) {
+            manager.RecordDemand(texA.Get(), 1100.0f, 5000.0f);
+            manager.RecordDemand(texA2.Get(), 1100.0f, 5000.0f);
+            manager.RecordDemand(texA3.Get(), 550.0f, 5000.0f);
+            manager.RecordDemand(texB.Get(), 1100.0f, 500.0f);
+            manager.EndSceneScanPass();
+            manager.TickRenderThread(1.0 / 60.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(*manager.GetTextureMappedTopMip(texA.Get()) <= 1u);
+        REQUIRE(*manager.GetTextureMappedTopMip(texA2.Get()) <= 1u);
+        REQUIRE(*manager.GetTextureMappedTopMip(texA3.Get()) <= 2u);
+        REQUIRE(*manager.GetTextureMappedTopMip(texB.Get()) == 2u);
+        REQUIRE(countingReader->lowPrioReads.load(std::memory_order_relaxed) <= 2u);
+
+        texB.Reset();
+        texA3.Reset();
+        texA2.Reset();
+        texA.Reset();
+        manager.Shutdown();
+    }
 }

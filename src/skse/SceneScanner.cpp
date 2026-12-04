@@ -514,6 +514,11 @@ namespace stt::skse
 
         // Fast-path during open-world gameplay: skip allocating sets and acquiring ui3d->lock
         // when no 3D preview menu is open and Inventory3DManager has no loaded preview models.
+        // On Skyrim VR, avoid touching Inventory3DManager::GetRuntimeData() on every gameplay frame
+        // when no preview menu is open (its VR offset is unverified relative to SE 1.5.97).
+        if (REL::Module::IsVR() && !previewMenuOpen) {
+            return;
+        }
         auto* inv3d = RE::Inventory3DManager::GetSingleton();
         const bool hasInvModels = inv3d && !inv3d->GetRuntimeData().loadedModels.empty();
         if (!previewMenuOpen && !hasInvModels) {
@@ -972,14 +977,16 @@ namespace stt::skse
             const float worldScale = std::max(0.01f, std::isfinite(geom->world.scale) ? geom->world.scale : 1.0f);
             float localTexelFactor = GetOrComputeTexelFactor(geom);
             if (localTexelFactor > 0.0f) {
-                // Incorporate material UV tiling scale (BSShaderMaterial::texCoordScale[0]) so tiled
-                // walls/floors with UV scale > 1 demand proportionally sharper mips.
+                // Incorporate material UV tiling scale (BSShaderMaterial::texCoordScale[0]):
+                // localTexelFactor is world units per 1.0 UV tile, so UV scale > 1 repeats the texture
+                // more frequently across the surface (smaller world span per tile -> divide by scale),
+                // while UV scale < 1 stretches the texture across more world units (needs higher res).
                 if (auto* sp = geom->GetGeometryRuntimeData().shaderProperty.get(); sp && sp->material) {
                     const auto& uvScale = sp->material->texCoordScale[0];
                     if (std::isfinite(uvScale.x) && std::isfinite(uvScale.y)) {
                         const float maxUvScale = std::max(std::fabs(uvScale.x), std::fabs(uvScale.y));
                         if (maxUvScale > 0.01f) {
-                            localTexelFactor *= std::clamp(maxUvScale, 0.25f, 32.0f);
+                            localTexelFactor /= std::clamp(maxUvScale, 0.25f, 32.0f);
                         }
                     }
                 }
@@ -1168,7 +1175,7 @@ namespace stt::skse
 
         // First pass after a load/cell transition gets a 4.0 ms/frame burst (mostly hidden behind
         // Skyrim's post-load FaderMenu fade-in) so nearby textures sharpen before the fade clears.
-        // Steady-state gameplay strictly respects SceneScanBudgetMs (default 0.50 ms/frame).
+        // Steady-state gameplay strictly respects SceneScanBudgetMs (default 0.35 ms/frame).
         const double stepBudgetMs = m_postResetBurst
             ? std::max(m_config.sceneScanBudgetMs, 4.0)
             : m_config.sceneScanBudgetMs;
@@ -1179,7 +1186,10 @@ namespace stt::skse
         while (!m_stack.empty() && !budgetExceeded) {
             auto obj = std::move(m_stack.back());
             m_stack.pop_back();
-            if (!obj || obj->GetAppCulled()) {
+            // Skip orphaned nodes kept alive solely by m_stack (refCount <= 1): they are no longer
+            // attached to the live scene graph, so their userData (TESObjectREFR*) or texture names
+            // may be stale or destroyed as soon as `obj` goes out of scope before FlushStepBatch().
+            if (!obj || obj->GetRefCount() <= 1u || obj->GetAppCulled()) {
                 continue;
             }
             if (!m_visitedThisPass.Insert(obj.get())) {

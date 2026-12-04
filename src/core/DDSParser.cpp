@@ -406,8 +406,10 @@ namespace stt
             if (errorOut) *errorOut = "Unexpected DDS header or pixel-format struct size";
             return std::nullopt;
         }
-        if (hdr.width == 0 || hdr.height == 0) {
-            if (errorOut) *errorOut = "Zero DDS dimensions";
+        // D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION is 16384; reject zero or oversized dimensions early
+        // so corrupt headers cannot overflow row/slice byte calculations.
+        if (hdr.width == 0u || hdr.height == 0u || hdr.width > 16384u || hdr.height > 16384u) {
+            if (errorOut) *errorOut = "Invalid DDS dimensions (must be 1..16384)";
             return std::nullopt;
         }
 
@@ -460,9 +462,10 @@ namespace stt
                 ml.width = std::max<std::uint32_t>(1u, info.width >> mip);
                 ml.height = std::max<std::uint32_t>(1u, info.height >> mip);
                 ml.rowPitch = ml.width * 3u;
-                ml.slicePitch = ml.rowPitch * ml.height;
+                const std::uint64_t sliceBytes = static_cast<std::uint64_t>(ml.rowPitch) * ml.height;
+                ml.slicePitch = static_cast<std::uint32_t>(sliceBytes);
                 ml.byteOffset = offset;
-                ml.byteSize = ml.slicePitch;
+                ml.byteSize = sliceBytes;
             } else {
                 ml = ComputeMipLayout(info.format, info.width, info.height, mip, offset);
             }
